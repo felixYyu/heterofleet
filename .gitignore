@@ -1,0 +1,46 @@
+# ---------- 通用 ----------
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.swo
+*~
+
+# ---------- 环境与密钥 ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kubeconfig*.yaml
+kubeconfig*.yml
+credentials.json
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------- 依赖与构建 ----------
+node_modules/
+dist/
+build/
+
+# ---------- 编辑器 ----------
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+
+# ---------- 本地调试产物 ----------
+.screens/
+.backup/
+*.bak
+*.bak-*

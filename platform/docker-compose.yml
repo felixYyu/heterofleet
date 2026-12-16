@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: heterofleet-db
+    environment:
+      POSTGRES_USER: heterofleet
+      POSTGRES_PASSWORD: heterofleet
+      POSTGRES_DB: heterofleet
+    ports:
+      - "5433:5432"
+    volumes:
+      - heterofleet-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U heterofleet -d heterofleet"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  api:
+    build: .
+    container_name: heterofleet-api
+    environment:
+      DATABASE_URL: postgresql://heterofleet:heterofleet@db:5432/heterofleet
+      WEBUI_INTERNAL_URL: http://host.docker.internal:3000
+      TOKEN_SECRET: heterofleet-local-dev-secret-change-me
+      SIM_INFER_SECONDS: "15"
+      SIM_KB_SECONDS: "18"
+      SIM_AGENT_SECONDS: "22"
+      SIM_TRAIN_SECONDS: "40"
+      WORKER_INTERVAL: "2"
+      RECONCILE_INTERVAL: "60"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./app:/srv/heterofleet/app:ro
+      - ./web:/srv/heterofleet/web:ro
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  heterofleet-pgdata:

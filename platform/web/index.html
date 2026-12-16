@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HeteroFleet · AI异构算力管理平台</title>
+<link rel="stylesheet" href="/styles.css?v=20261216d">
+<link rel="stylesheet" href="/monitor.css?v=20261216d">
+</head>
+<body>
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="logo brand-logo" title="HeteroFleet"><img src="/logo.png?v=1" alt="HeteroFleet"></div>
+      <div class="brand-text">
+        <div class="brand-name">AI异构算力管理平台</div>
+        <div class="brand-sub">HeteroFleet Platform</div>
+      </div>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="side-foot">openGauss 兼容 · HAMi 调度<br>Docker 快速体验环境</div>
+  </aside>
+  <div class="main">
+    <header class="topbar" id="topbar">
+      <div class="crumb" id="crumb">控制台</div>
+      <div class="top-right">
+        <span class="env-dot"></span><span class="env-txt">本地体验</span>
+        <select id="roleSel" class="role-sel" onchange="switchIdentity(this.value)">
+          <option value="zhangwei">张伟 · 普通用户（设计部）</option>
+          <option value="lina">李娜 · 普通用户（工艺部）</option>
+          <option value="wangqiang">王强 · 普通用户（数据中心）</option>
+          <option value="admin">平台管理员</option>
+        </select>
+      </div>
+    </header>
+    <main id="view" class="view"></main>
+  </div>
+</div>
+<div id="modalRoot"></div>
+<div id="toast" class="toast"></div>
+<script src="/app.js?v=20261216d"></script>
+<script src="/monitor.js?v=20261216e"></script>
+</body>
+</html>
