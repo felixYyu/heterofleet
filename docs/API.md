@@ -32,9 +32,9 @@
 | POST | `/cp/apps` | 管理员 | 新建应用，返回 `app_key` / `app_secret`（Secret 仅本次明文返回） |
 | PUT | `/cp/apps/{app_id}` | 管理员 | 更新应用信息 |
 | POST | `/cp/apps/{app_id}/credentials/reset` | 管理员 | 重置应用密钥，旧密钥立即失效 |
-| POST | `/cp/apps/{app_id}/disable` | 管理员 | 停用应用并回收配额，凭证即时失效 |
+| POST | `/cp/apps/{app_id}/disable` | 管理员 | 停用应用并回收配额，凭证即时失效；同时自动关闭该应用的待审批算力申请 |
 | GET | `/cp/apps/{app_id}/quota` | 登录 | 应用在各卡型上的配额明细 |
-| POST | `/cp/apps/{app_id}/quota-requests` | 登录 | 提交算力额度申请（上限、周期、峰值依据） |
+| POST | `/cp/apps/{app_id}/quota-requests` | 登录 | 提交算力额度申请（上限、周期、峰值依据）；停用或归档应用返回 `409 APP_INACTIVE` |
 | POST | `/cp/apps/{app_id}/quota/reclaim` | 管理员 | 发起分类回收（冻结 → 清理排队 → 排空 → 回收） |
 
 ### 1.4 审批
@@ -42,7 +42,7 @@
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/cp/approval/requests` | 管理员 | 待审批的算力额度申请与接入申请 |
-| POST | `/cp/approval/requests/{req_id}/approve` | 管理员 | 通过额度申请（超额返回 `409 OVERSELL_EXCEEDED`） |
+| POST | `/cp/approval/requests/{req_id}/approve` | 管理员 | 通过额度申请（超额返回 `409 OVERSELL_EXCEEDED`；应用已停用返回 `409 APP_INACTIVE`） |
 | POST | `/cp/approval/requests/{req_id}/reject` | 管理员 | 驳回额度申请 |
 | GET | `/cp/app-applications` | 登录 | 外部系统接入申请列表 |
 | POST | `/cp/app-applications` | 登录 | 提交外部系统接入申请 |
@@ -76,7 +76,8 @@
 | POST | `/cp/models/{model_id}/deploy` | 管理员 | 部署模型（完成后自动接入路由） |
 | POST | `/cp/models/{model_id}/stop` | 管理员 | 停止模型并从路由下线 |
 | GET | `/cp/routes` | 登录 | 逻辑模型路由规则 |
-| PUT | `/cp/routes/{logical_model}` | 管理员 | 更新路由候选、优先级、权重与 fallback |
+| POST | `/cp/routes` | 管理员 | 新增路由规则（逻辑模型名唯一；校验候选后端存在性、优先级 1–99、权重 1–100、密级与任务类型） |
+| PUT | `/cp/routes/{logical_model}` | 管理员 | 更新路由候选、优先级、权重与 fallback（与新增共用校验） |
 
 ### 1.8 硬件台账
 
@@ -88,6 +89,7 @@
 | POST | `/cp/resources/nodes/{node_name}/admit` | 管理员 | 纳管节点 |
 | POST | `/cp/resources/nodes/{node_name}/cordon` | 管理员 | 节点维护（设备置 `maintenance`，从总量剔除并收敛在途任务） |
 | POST | `/cp/resources/nodes/{node_name}/remove` | 管理员 | 下架节点（设备置 `retired`） |
+| POST | `/cp/resources/nodes/{node_name}/relist` | 管理员 | 重新上架已下架节点（按实时库存仅恢复该节点真实存在的物理卡并重算配额） |
 | POST | `/cp/resources/devices/{device_id}/isolate` | 管理员 | 隔离故障设备 |
 | POST | `/cp/resources/devices/{device_id}/restore` | 管理员 | 设备回池 |
 | POST | `/cp/resources/reconcile` | 管理员 | 手动触发一次 HAMi 对账 |

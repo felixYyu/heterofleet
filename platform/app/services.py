@@ -14,7 +14,7 @@ from security import clearance_of
 
 TASK_TYPES = ("inference", "kb_qa", "agent", "training")
 TASK_TYPE_LABEL = {"inference": "模型推理", "kb_qa": "知识库问答", "agent": "Agent 执行", "training": "模型微调"}
-DOMESTIC_GPU = ("K100_AI", "Ascend910B")
+DOMESTIC_GPU = ("K100_AI", "Ascend910B", "MLU370")
 LOGICAL_TO_TASK = {"inference": "all", "kb_qa": "all", "agent": "all"}
 
 SIM_SECONDS = {
@@ -418,7 +418,19 @@ def _gpu_type_from_model(model_name):
         return "K100_AI"
     if "ASCEND" in m or "910" in m:
         return "Ascend910B"
+    if "MLU" in m or "CAMBRICON" in m:
+        return "MLU370"
     return model_name or "UNKNOWN"
+
+
+def _devices_as_inventory(base, timeout):
+    """WebUI 库存可能漏掉只走设备清单的厂商（如 MLU），用 /api/v1/devices 补齐。"""
+    try:
+        r = httpx.get(base + "/api/v1/devices", timeout=timeout)
+        r.raise_for_status()
+        return (r.json() or {}).get("list") or []
+    except Exception:
+        return []
 
 
 def fetch_inventory(timeout=4.0):
@@ -426,9 +438,20 @@ def fetch_inventory(timeout=4.0):
     try:
         r = httpx.get(base + "/api/v1/overview/inventory", timeout=timeout)
         r.raise_for_status()
-        return r.json()
+        inv = r.json()
     except Exception as e:  # L4 保护规则：监控/库存源不可达时不摘卡
         return {"_error": str(e)}
+    devs = inv.setdefault("devices", [])
+    covered = {d.get("node") for d in devs}
+    for d in _devices_as_inventory(base, timeout):
+        node = d.get("nodeName")
+        if not node or node in covered or not d.get("uuid"):
+            continue
+        devs.append({
+            "node": node, "provider": d.get("vendor"), "deviceId": d.get("uuid"),
+            "model": d.get("type"), "healthy": d.get("health", True),
+        })
+    return inv
 
 
 def reconcile_tick():

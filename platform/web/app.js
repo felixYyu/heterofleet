@@ -49,6 +49,18 @@ function modal(title, bodyHtml, footerHtml, wide) {
     <div class="modal-b">${bodyHtml}</div>${footerHtml ? `<div class="modal-f">${footerHtml}</div>` : ''}</div></div>`;
 }
 function closeModal() { $('modalRoot').innerHTML = ''; }
+// 企业级危险操作确认：结构化影响预览 + 二次确认，替代浏览器原生 confirm
+// opts: { title, desc, impacts:[str], danger:true, confirmText, onConfirm }
+function confirmAction(opts) {
+  const impacts = (opts.impacts || []).map((s) => `<li>${s}</li>`).join('');
+  const body = `${opts.desc ? `<div class="note">${opts.desc}</div>` : ''}
+    ${impacts ? `<div class="ca-label">操作影响</div><ul class="ca-list">${impacts}</ul>` : ''}
+    ${opts.danger ? `<div class="ca-warn">⚠ 此操作不可直接撤销，请确认影响范围后继续。</div>` : ''}`;
+  const okCls = opts.danger ? 'btn btn-danger' : 'btn btn-primary';
+  modal(opts.title || '请确认', body,
+    `<button class="btn" onclick="closeModal()">取消</button><button class="${okCls}" id="caOk">${opts.confirmText || '确认执行'}</button>`);
+  $('caOk').onclick = async () => { closeModal(); await opts.onConfirm(); };
+}
 function pageHead(title, desc, actions = '') {
   return `<div class="page-head"><div class="page-title"><h1>${h(title)}</h1><p>${desc}</p></div><div class="head-actions">${actions}</div></div>`;
 }
@@ -77,6 +89,7 @@ const MONITOR_LABEL = { overview: '集群概览', nodes: '节点管理', acceler
 
 function buildNav(active) {
   if (String(active || '').startsWith('monitor/')) active = active.split('/').slice(0, 2).join('/');
+  if (String(active || '').startsWith('routes/')) active = 'routes';
   if (S.role === 'admin') {
     $('nav').innerHTML = `<div class="nav-group">管理后台</div>
       <div class="nav-item ${active === 'models' ? 'active' : ''}" onclick="go('models')"><span class="ic">▣</span>模型管理</div>
@@ -101,8 +114,9 @@ function go(route) { location.hash = '#/' + route; }
 function switchIdentity(val) {
   if (val === 'admin') { S.role = 'admin'; S.user = 'admin'; } else { S.role = 'user'; S.user = val; }
   const cur = currentRoute();
-  if (S.role === 'user' && ADMIN_ONLY.includes(cur)) go('home');
-  else if (S.role === 'admin' && USER_ONLY.includes(cur)) go('pool-quota');
+  const curBase = cur.startsWith('routes/') ? 'routes' : cur;
+  if (S.role === 'user' && ADMIN_ONLY.includes(curBase)) go('home');
+  else if (S.role === 'admin' && USER_ONLY.includes(curBase)) go('pool-quota');
   else if (S.role === 'admin' && (cur === 'home' || !cur)) go('pool-quota');
   else render();
 }
@@ -124,19 +138,24 @@ async function render() {
   let route = currentRoute();
   let pageFn = PAGES[route];
   if (!pageFn) {
-    if (/^monitor\/nodes\/[^/]+$/.test(route)) pageFn = pageMonNodeDetail;
+    if (/^routes\/(new|edit\/[^/]+)$/.test(route)) pageFn = pageRouteForm;
+    else if (/^monitor\/nodes\/[^/]+$/.test(route)) pageFn = pageMonNodeDetail;
     else if (/^monitor\/accelerators\/[^/]+$/.test(route)) pageFn = pageMonAccDetail;
     else if (/^monitor\/workloads\/[^/]+\/containers\/[^/]+$/.test(route)) pageFn = pageMonContainerDetail;
     else if (/^monitor\/workloads\/[^/]+$/.test(route)) pageFn = pageMonWorkloadDetail;
   }
   if (!pageFn) { go(S.role === 'admin' ? 'pool-quota' : 'home'); return; }
-  if (S.role === 'user' && (ADMIN_ONLY.includes(route) || route.startsWith('monitor/'))) { go('home'); return; }
-  if (S.role === 'admin' && USER_ONLY.includes(route)) { go('pool-quota'); return; }
+  const routeBase = route.startsWith('routes/') ? 'routes' : route;
+  if (S.role === 'user' && (ADMIN_ONLY.includes(routeBase) || route.startsWith('monitor/'))) { go('home'); return; }
+  if (S.role === 'admin' && USER_ONLY.includes(routeBase)) { go('pool-quota'); return; }
+  const sameRoute = S.route === route;
+  const keepTop = sameRoute ? $('view').scrollTop : 0;
   S.route = route;
   buildNav(route);
-  $('crumb').innerHTML = `控制台 / <b>${h(TITLES[route] || route)}</b>`;
-  $('view').innerHTML = '<div class="empty">加载中…</div>';
+  $('crumb').innerHTML = `控制台 / <b>${h(TITLES[routeBase] || route)}</b>`;
+  if (!sameRoute) $('view').innerHTML = '<div class="empty">加载中…</div>';
   try { await pageFn(); } catch (e) { $('view').innerHTML = `<div class="note" style="border-left-color:var(--bad)"><b>加载失败：</b>${h(e.message)}</div>`; }
+  $('view').scrollTop = keepTop;
 }
 // 四个监控页共用的 HAMi 快照（带短时缓存，切换页不重复请求）
 async function hamiSnapshot(force) {
@@ -193,18 +212,20 @@ async function pageHome() {
 }
 
 async function pageNewTask() {
-  const [apps, routes] = await Promise.all([api('GET', '/cp/apps'), api('GET', '/cp/routes')]);
+  const [appsAll, routes] = await Promise.all([api('GET', '/cp/apps'), api('GET', '/cp/routes')]);
+  const apps = appsAll.filter((a) => a.state === 'active');
+  const disabledCount = appsAll.length - apps.length;
   S.cache.newApps = apps; S.cache.newRoutes = routes.rules.filter((r) => r.enabled);
   $('view').innerHTML = pageHead('新建任务', '任务从所选应用配额取用算力；不填写卡型、卡数，由平台策略模板决定。') + `
-    <div class="note"><b>调度说明</b>　提交后按「应用上限 + 物理余量」双重校验：均满足直接锁定并运行；应用上限不足进入应用内 FIFO 队列，物理余量不足进入全局 FIFO 队列。任务结束自动归还配额并结算用量。</div>
+    <div class="note"><b>调度说明</b>　提交后按「应用上限 + 物理余量」双重校验：均满足直接锁定并运行；应用上限不足进入应用内 FIFO 队列，物理余量不足进入全局 FIFO 队列。任务结束自动归还配额并结算用量。${disabledCount ? `<br><b>应用范围</b>　已停用的 ${disabledCount} 个应用不可新建任务，不在下方列表展示。` : ''}</div>
     <div class="card" style="max-width:760px"><div class="card-h"><h3>任务参数</h3><span class="sub">普通用户视图</span></div><div class="card-b">
       <div class="row2">
-        <div class="field"><label>所属应用</label><select id="tApp" onchange="syncTaskForm()">${apps.map((a) => `<option value="${a.id}" data-type="${a.type}" data-sec="${a.sec_level}">${h(a.name)}（${TYPE_LABEL[a.type] || a.type} · ${a.sec_level}）</option>`).join('')}</select><span class="hint" id="tQuotaHint"></span></div>
+        <div class="field"><label>所属应用</label><select id="tApp" onchange="syncTaskForm()" ${apps.length ? '' : 'disabled'}>${apps.length ? apps.map((a) => `<option value="${a.id}" data-type="${a.type}" data-sec="${a.sec_level}">${h(a.name)}（${TYPE_LABEL[a.type] || a.type} · ${a.sec_level}）</option>`).join('') : '<option value="">暂无启用中的应用</option>'}</select><span class="hint" id="tQuotaHint"></span></div>
         <div class="field"><label>任务类型</label><select id="tType" onchange="syncTaskForm()"><option value="inference">模型推理</option><option value="kb_qa">知识库问答</option><option value="agent">Agent 执行</option><option value="training">模型微调</option></select></div>
       </div>
       <div class="field" id="tModelField"><label>逻辑模型名</label><select id="tModel"></select><span class="hint">仅展示当前应用密级可用的逻辑模型；平台按路由策略选择物理后端。</span></div>
       <div class="field"><label id="tPromptLabel">业务参数 / Prompt</label><textarea id="tPrompt" placeholder="输入 Prompt 或业务说明…"></textarea></div>
-      <button class="btn btn-primary" onclick="submitTask()">提交任务</button>
+      <button class="btn btn-primary" onclick="submitTask()" ${apps.length ? '' : 'disabled'}>提交任务</button>
     </div></div>`;
   syncTaskForm();
 }
@@ -212,6 +233,11 @@ function syncTaskForm() {
   const sel = $('tApp'); if (!sel) return;
   const opt = sel.selectedOptions[0]; const app = S.cache.newApps.find((a) => String(a.id) === sel.value);
   const tt = $('tType').value;
+  if (!opt || !app) {
+    $('tModel').innerHTML = '<option value="">无可用模型</option>';
+    $('tQuotaHint').textContent = '暂无启用中的应用，请先在「应用管理」启用应用';
+    return;
+  }
   const sec = opt.dataset.sec;
   const clr = sec === '秘密' ? 2 : 1;
   const rules = S.cache.newRoutes.filter((r) => r.max_clearance >= clr);
@@ -222,6 +248,8 @@ function syncTaskForm() {
   $('tQuotaHint').textContent = active.length ? '生效配额：' + active.map((q) => `${q.gpu_type} ${q.limit_total - q.used}/${q.limit_total}`).join('，') : '该应用暂无生效配额，提交前请先申请';
 }
 async function submitTask() {
+  if (!$('tApp') || !$('tApp').value) { toast('暂无启用中的应用，无法新建任务'); return; }
+  if (!S.cache.newApps.some((a) => String(a.id) === $('tApp').value && a.state === 'active')) { toast('所选应用已停用，不能新建任务'); return; }
   const app_id = Number($('tApp').value), task_type = $('tType').value;
   const body = { app_id, task_type, prompt: $('tPrompt').value.trim() };
   if (task_type !== 'training') body.logical_model = $('tModel').value;
@@ -235,7 +263,7 @@ async function submitTask() {
 async function pageTasks() {
   const tasks = await api('GET', '/cp/tasks');
   S.cache.tasks = tasks;
-  $('view').innerHTML = pageHead('我的任务', '实时状态由控制面 worker 每 2 秒推进（本地演示：推理 15s / 问答 18s / Agent 22s / 微调 40s 自动完成）。', `<button class="btn btn-primary" onclick="go('newtask')">＋ 新建任务</button>`) + `
+  $('view').innerHTML = pageHead('我的任务', '实时展示任务状态与资源占用。', `<button class="btn btn-primary" onclick="go('newtask')">＋ 新建任务</button>`) + `
     <div class="card"><div class="card-b table-wrap"><table>
       <thead><tr><th>任务</th><th>应用</th><th>类型</th><th>逻辑模型</th><th>卡型</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead><tbody>
       ${tasks.map((t) => {
@@ -270,8 +298,8 @@ async function pageQuota() {
   const quotas = details.flatMap((d) => d.quotas);
   S.cache.quotaApps = apps;
   $('view').innerHTML = pageHead('算力申请', '按「主体 / 分区 / 额度 / 周期」四维申请应用配额；管理员审批后生效。', `<button class="btn btn-primary" onclick="openQuotaReqModal()">＋ 新建申请</button>`) + `
-    <div class="note"><b>申请范围</b>　① 申请主体＝业务应用（负责人提交、管理员审批）；② 资源分区＝卡型（秘密级应用仅可选国产卡 K100_AI / Ascend910B）；③ 额度＝软配额上限（按需取用，非独占）并填写近 14 天 P95 峰值依据，知识库可另报常驻保障；④ 周期＝有效期。
-      <br><b>授信上限</b>　平台当前授信系数 <b>1.3</b>、已预留系统冗余（由管理员在管理后台配置，本页只读）。<b>分类回收</b>　知识库保留常驻保障；Agent 冻结后排空在途；推理/微调标准回收（冻结 → 排空 → 回收，在途不中断）。</div>
+    <div class="note"><b>申请范围</b>　① 申请主体＝业务应用（负责人提交、管理员审批）；② 资源分区＝卡型（秘密级应用仅可选国产卡型）；③ 额度＝软配额上限（按需取用，非独占）并填写近 14 天 P95 峰值依据，知识库可另报常驻保障；④ 周期＝有效期。
+      <br><b>授信上限</b>　平台当前授信系数 <b>1.3</b>、已预留系统冗余（由管理员在管理后台配置，本页只读）。<b>分类回收</b>　知识库保留常驻保障；Agent 冻结后排空在途；推理/微调标准回收（冻结 → 排空 → 回收，在途不中断）。<br><b>停用规则</b>　已停用的应用不可申请算力或新建任务；停用时待审批的算力申请自动关闭，审批时也会拦截。</div>
     <div class="card"><div class="card-h"><h3>我的应用配额</h3><span class="sub">上限 / 常驻保障 / 占用 / 可用 / 有效期</span></div><div class="card-b table-wrap"><table>
       <thead><tr><th>应用</th><th>类型</th><th>卡型</th><th>上限</th><th>常驻保障</th><th>占用</th><th>可用</th><th>有效期至</th><th>状态</th></tr></thead><tbody>
       ${quotas.map((q) => `<tr><td>${h(q.app_name)}</td><td>${TYPE_LABEL[q.app_type] || q.app_type}</td><td>${h(q.gpu_type)}</td><td>${q.limit_total}</td><td>${q.reserved}</td><td>${q.used}</td><td>${q.available}</td><td>${q.valid_until || '—'}</td><td>${badge(...(QSTATE[q.state] || [q.state, 'b-muted']))}</td></tr>`).join('') || emptyRow(9, '暂无配额，点击右上角新建申请')}
@@ -282,11 +310,12 @@ async function pageQuota() {
       </tbody></table></div></div>`;
 }
 function openQuotaReqModal() {
-  const apps = S.cache.quotaApps || [];
+  const apps = (S.cache.quotaApps || []).filter((a) => a.state === 'active');
+  if (!apps.length) { toast('暂无启用中的应用，无法申请算力'); return; }
   modal('新建算力申请', `
     <div class="row2">
-      <div class="field"><label>申请主体（业务应用）</label><select id="qApp" onchange="syncQuotaApp()">${apps.map((a) => `<option value="${a.id}" data-sec="${a.sec_level}" data-type="${a.type}">${h(a.name)}（${a.sec_level}）</option>`).join('')}</select></div>
-      <div class="field"><label>资源分区（卡型）</label><select id="qType"><option value="A100">A100（NVIDIA）</option><option value="K100_AI">K100_AI（海光）</option><option value="Ascend910B">Ascend910B（昇腾）</option></select></div>
+      <div class="field"><label>申请主体（业务应用）</label><select id="qApp" onchange="syncQuotaApp()">${apps.map((a) => `<option value="${a.id}" data-sec="${a.sec_level}" data-type="${a.type}">${h(a.name)}（${a.sec_level}）</option>`).join('')}</select><span class="hint">仅启用中的应用可申请算力，已停用应用不在此列表</span></div>
+      <div class="field"><label>资源分区（卡型）</label><select id="qType"><option value="A100">A100（NVIDIA）</option><option value="K100_AI">K100_AI（海光）</option><option value="Ascend910B">Ascend910B（昇腾）</option><option value="MLU370">MLU370（寒武纪）</option></select></div>
     </div>
     <div class="row3">
       <div class="field"><label>申请上限（卡）</label><input id="qLimit" type="number" min="1" value="2"></div>
@@ -300,7 +329,7 @@ function openQuotaReqModal() {
 }
 function syncQuotaApp() {
   const opt = $('qApp').selectedOptions[0]; const sec = opt.dataset.sec; const type = opt.dataset.type;
-  Array.from($('qType').options).forEach((o) => { o.disabled = sec === '秘密' && !['K100_AI', 'Ascend910B'].includes(o.value); });
+  Array.from($('qType').options).forEach((o) => { o.disabled = sec === '秘密' && !['K100_AI', 'Ascend910B', 'MLU370'].includes(o.value); });
   if ($('qType').selectedOptions[0].disabled) $('qType').value = 'K100_AI';
   $('qReserved').disabled = type !== 'knowledge_base';
   if (type !== 'knowledge_base') $('qReserved').value = 0;
@@ -349,7 +378,7 @@ async function pageUsage() {
 async function pageKb() {
   const kbs = await api('GET', '/cp/knowledge-bases');
   S.cache.kbs = kbs;
-  $('view').innerHTML = pageHead('知识库', '上传文档并标注密级；检索阶段按令牌密级声明过滤。索引重建由后台自动完成。') + `
+  $('view').innerHTML = pageHead('知识库', '上传文档并标注密级，检索按令牌密级过滤。') + `
     <div class="grid g2">${kbs.map((k) => `<div class="card"><div class="card-h"><h3>${h(k.name)}</h3>${badge(k.sec_level === '秘密' ? '秘密' : '内部', k.sec_level === '秘密' ? 'b-bad' : 'b-info')}</div><div class="card-b">
       <div class="grid g3 mb12"><div class="stat"><div class="label">文档</div><div class="num">${k.docs_count}</div></div><div class="stat"><div class="label">分块</div><div class="num">${num(k.chunks_count)}</div></div><div class="stat"><div class="label">索引状态</div><div class="num" style="font-size:15px;margin-top:8px">${k.status === 'ready' ? '就绪' : '重建中'}</div></div></div>
       <div class="desc mb12">负责人：${h(k.owner_name)} · 更新于 ${fmt(k.updated_at)}</div>
@@ -437,7 +466,7 @@ async function stopModel(id) { try { await api('POST', `/cp/models/${id}/stop`);
 async function pageDeploy() {
   const models = await api('GET', '/cp/models');
   const candidates = models.filter((m) => ['registered', 'stopped'].includes(m.status));
-  $('view').innerHTML = pageHead('模型部署', '选择模型配置逻辑名、框架与密级后提交；界面不出现卡型、卡数、节点，按模型规模自动匹配算力，资源不足进入部署队列。') + `
+  $('view').innerHTML = pageHead('模型部署', '按模型规模自动匹配算力，资源不足进入部署队列。') + `
     <div class="card" style="max-width:820px"><div class="card-h"><h3>提交部署</h3><span class="sub">部署完成后自动注册 backend 并接入路由</span></div><div class="card-b">
       <div class="row2">
         <div class="field"><label>选择模型</label><select id="dModel">${candidates.map((m) => `<option value="${m.id}" data-logical="${h(m.logical_model)}" data-runtime="${h(m.runtime)}" data-sec="${h(m.sec_level)}">${h(m.name)} ${h(m.version)}（${h(m.status)}）</option>`).join('') || '<option value="">暂无可部署模型，请先在模型管理注册</option>'}</select></div>
@@ -468,7 +497,7 @@ async function submitDeploy() {
 async function pageApps() {
   const [apps, users] = await Promise.all([api('GET', '/cp/apps'), api('GET', '/cp/users')]);
   S.cache.apps = apps; S.cache.users = users;
-  $('view').innerHTML = pageHead('业务应用', '业务应用是算力配额、模型调用与用量计量的统一主体；对外只暴露 AppKey / AppSecret，不暴露 virtual key 与物理后端。', `<button class="btn btn-primary" onclick="openAppCreate()">＋ 新建业务应用</button>`) + `
+  $('view').innerHTML = pageHead('业务应用', '算力配额、模型调用与用量计量的统一主体。', `<button class="btn btn-primary" onclick="openAppCreate()">＋ 新建业务应用</button>`) + `
     <div class="note"><b>API 集成流程</b>　业务系统提交接入申请（申请名称、密级、逻辑模型、来源 IP）→ 管理员在「审批管理」通过 → 平台自动创建业务应用并颁发 AppKey / AppSecret（Secret 仅首次明文展示，平台只存哈希）→ 业务系统用 <span class="mono">POST /v1/oauth/token</span>（client_credentials）换取 1 小时 access_token → 调用 <span class="mono">/v1/chat/completions</span>。调用产生的用量记入该应用。</div>
     <div class="card"><div class="card-b table-wrap"><table>
       <thead><tr><th>应用</th><th>负责人</th><th>密级</th><th>配额上限 / 已用</th><th>AppKey</th><th>API 接入</th><th>状态</th><th>操作</th></tr></thead><tbody>
@@ -532,12 +561,18 @@ async function saveAppCred(appId) {
   try { await api('PUT', `/cp/apps/${appId}`, { scopes: $('cScopes').value.trim(), ip_whitelist: $('cIp').value.trim() }); closeModal(); toast('模型权限与 IP 白名单已保存'); render(); } catch (e) { toast(e.message); }
 }
 async function resetCred(appId) {
-  if (!confirm('重置后旧 AppSecret 立即失效，确认继续？')) return;
-  try {
-    const res = await api('POST', `/cp/apps/${appId}/credentials/reset`);
-    const a = S.cache.apps.find((x) => x.id === appId);
-    showCredResult(a ? a.name : '#' + appId, res.app_key, res.app_secret, 'AppSecret 已重置，旧密钥立即失效。');
-  } catch (e) { toast(e.message); }
+  confirmAction({
+    title: '重置应用凭证', confirmText: '确认重置', danger: true,
+    desc: '重置该应用的 AppKey / AppSecret。',
+    impacts: ['旧 AppSecret 立即失效，正在使用旧密钥的调用方需同步更新', '新密钥仅在本次展示，请妥善保存', '操作写入审计日志'],
+    onConfirm: async () => {
+      try {
+        const res = await api('POST', `/cp/apps/${appId}/credentials/reset`);
+        const a = S.cache.apps.find((x) => x.id === appId);
+        showCredResult(a ? a.name : '#' + appId, res.app_key, res.app_secret, 'AppSecret 已重置，旧密钥立即失效。');
+      } catch (e) { toast(e.message); }
+    },
+  });
 }
 function openAppEdit(appId) {
   const a = S.cache.apps.find((x) => x.id === appId);
@@ -550,64 +585,85 @@ async function saveAppEdit(appId) {
   try { await api('PUT', `/cp/apps/${appId}`, { name: $('eName').value.trim(), scopes: $('eScopes').value.trim(), ip_whitelist: $('eIp').value.trim() }); closeModal(); toast('已保存'); render(); } catch (e) { toast(e.message); }
 }
 async function disableApp(appId) {
-  if (!confirm('停用后 AppKey 立即失效、排队任务清理、生效配额进入排空回收，确认停用？')) return;
-  try { await api('POST', `/cp/apps/${appId}/disable`); closeModal(); toast('应用已停用'); render(); } catch (e) { toast(e.message); }
+  confirmAction({
+    title: '停用业务应用', confirmText: '确认停用', danger: true,
+    desc: '停用后该应用将无法通过网关调用模型，也不能再申请算力或新建任务。',
+    impacts: ['AppKey / AppSecret 立即失效', '排队中的任务被清理，不可再新建任务', '待审批的算力申请自动关闭，不可再申请算力', '生效配额进入排空回收，在途任务自然完成后归还', '操作写入审计日志'],
+    onConfirm: async () => {
+      try { await api('POST', `/cp/apps/${appId}/disable`); closeModal(); toast('应用已停用'); render(); } catch (e) { toast(e.message); }
+    },
+  });
 }
 
 async function pagePoolQuota() {
-  const [qv, apps, nodes, devices, events] = await Promise.all([
+  const [qv, apps, nodes, devices] = await Promise.all([
     api('GET', '/cp/quotas'), api('GET', '/cp/apps'), api('GET', '/cp/resources/nodes'),
-    api('GET', '/cp/resources/devices'), api('GET', '/cp/resources/events?limit=30'),
+    api('GET', '/cp/resources/devices'),
   ]);
   S.cache.qv = qv;
   const appQuotas = apps.flatMap((a) => a.quotas.map((q) => ({ app: a.name, app_type: a.type, sec_level: a.sec_level, ...q })));
-  const healthyTotal = nodes.reduce((s, n) => s + (n.device_states.healthy || 0), 0);
-  const suspect = devices.filter((d) => d.state === 'suspect').length;
-  const pendingDev = devices.filter((d) => d.state === 'pending').length;
-  const activeApps = apps.filter((a) => a.state === 'active').length;
-  $('view').innerHTML = pageHead('配额视图', '物理三段式配额（控制面强一致）与应用配额（两级治理）两套账本；设备实时监控见 HAMi-WebUI 原生页面。', `<button class="btn" onclick="syncReconcile()">⟳ 立即对账</button><button class="btn btn-primary" onclick="openOversellModal()">⚙ 授信超卖配置</button>`) + `
-    <div class="grid g4 mb18">
-      <div class="stat"><div class="label">健康卡（计入总量）</div><div class="num">${healthyTotal}<small>卡</small></div><div class="desc">观察中 ${suspect} 卡${pendingDev ? ` · 待验收 ${pendingDev} 卡` : ''}</div></div>
-      <div class="stat"><div class="label">生效应用 / 配额项</div><div class="num">${activeApps}<small>个</small></div><div class="desc">配额项 ${appQuotas.filter((q) => ['active', 'notifying'].includes(q.state)).length} 条</div></div>
-      <div class="stat"><div class="label">授信超卖系数</div><div class="num">${qv.oversell_ratio}</div><div class="desc">系统冗余预留 ${qv.reserved_percent}% · 仅管理员可改</div></div>
-      <div class="stat"><div class="label">最近配置修改人</div><div class="num" style="font-size:15px;margin-top:8px">${h(qv.last_modified_by || 'system')}</div><div class="desc">仅影响新审批申请，不追溯已生效配额</div></div>
-    </div>
-    <div class="card"><div class="card-h"><h3>物理配额视图（三段式）</h3><span class="sub">总量 = 占用 + 锁定 + 可用 · 由健康设备数派生，禁止人工直接改总数</span></div><div class="card-b table-wrap"><table>
+  const flt = S.opsFilter || '';
+  const fNodes = flt ? nodes.filter((n) => n.gpu_type === flt) : nodes;
+  // 物理卡运维排序：待处理/异常在前，健康其次，退役卡沉底
+  const dvRank = { pending: 0, suspect: 1, isolated: 2, healthy: 3, maintenance: 4, offline: 5, retired: 6 };
+  const sortedDevices = devices.slice().sort((a, b) => (dvRank[a.state] ?? 9) - (dvRank[b.state] ?? 9));
+  const fDevices = flt ? sortedDevices.filter((d) => d.gpu_type === flt) : sortedDevices;
+  const filterBar = flt ? `<div class="rel-bar"><span class="rel-txt">仅看卡型 <b>${h(flt)}</b> 的节点与设备</span><button class="btn btn-sm" onclick="clearOpsFilter()">✕ 清除</button></div>` : '';
+  const nodeRows = fNodes.map((n) => `<tr><td title="${h(n.name)}"><b>${h(n.name)}</b></td><td>${h(n.gpu_type)}</td><td>${badge(...(NSTATE[n.state] || [n.state, 'b-muted']))}</td>
+    <td>${Object.entries(n.device_states).map(([s, c]) => `${badge((DSTATE[s] || [s, 'b-muted'])[0], (DSTATE[s] || [s, 'b-muted'])[1])} ×${c}`).join(' ') || '<span class="muted">无设备</span>'}</td><td>${fmt(n.last_heartbeat)}</td>
+    <td>${n.state === 'pending' ? `<button class="btn btn-sm btn-primary" onclick="nodeAction('${h(n.name)}','admit')">纳入资源池</button>` : ''}
+        ${n.state === 'active' ? `<button class="btn btn-sm" onclick="nodeAction('${h(n.name)}','cordon')">停止分配</button>` : ''}
+        ${['active', 'maintenance', 'offline', 'pending'].includes(n.state) ? `<button class="btn btn-sm btn-danger" onclick="nodeAction('${h(n.name)}','remove')">下架</button>` : ''}
+        ${n.state === 'retired' ? `<button class="btn btn-sm btn-primary" onclick="nodeAction('${h(n.name)}','relist')">上架</button>` : ''}</td></tr>`).join('') || emptyRow(6);
+  const pageSize = S.devPageSize || 10;
+  const totalPages = Math.max(1, Math.ceil(fDevices.length / pageSize));
+  const page = Math.min(Math.max(1, S.devPage || 1), totalPages);
+  const pageDevices = fDevices.slice((page - 1) * pageSize, page * pageSize);
+  const deviceRows = pageDevices.map((d) => `<tr><td title="${h(d.node_name)}">${h(d.node_name)}</td><td>${d.device_index}</td><td>${h(d.gpu_type)}</td><td class="mono" title="${h(d.uuid)}">${h(d.uuid)}</td><td>${badge(...(DSTATE[d.state] || [d.state, 'b-muted']))}</td><td title="${h(d.fault_code || '—')}">${h(d.fault_code || '—')}</td>
+    <td>${d.state === 'pending' ? `<button class="btn btn-sm btn-primary" onclick="deviceAction(${d.id},'restore')">纳入</button>` : ''}
+        ${['healthy', 'suspect'].includes(d.state) ? `<button class="btn btn-sm btn-danger" onclick="deviceAction(${d.id},'isolate')">隔离</button>` : ''}
+        ${['isolated', 'maintenance', 'suspect', 'offline'].includes(d.state) ? `<button class="btn btn-sm" onclick="deviceAction(${d.id},'restore')">回池</button>` : ''}</td></tr>`).join('') || emptyRow(7);
+  const devicePager = fDevices.length ? `<div class="pager"><span>共 ${fDevices.length} 张卡 · 第 ${page} / ${totalPages} 页</span><div class="pager-ctrl">
+      <select onchange="setDevPageSize(this.value)" title="每页显示条数">${[10, 20, 50].map((n) => `<option value="${n}" ${n === pageSize ? 'selected' : ''}>${n} 条/页</option>`).join('')}</select>
+      <button class="pager-btn" ${page <= 1 ? 'disabled' : ''} onclick="setDevPage(${page - 1})">‹ 上一页</button>
+      <button class="pager-btn" ${page >= totalPages ? 'disabled' : ''} onclick="setDevPage(${page + 1})">下一页 ›</button>
+    </div></div>` : '';
+  $('view').innerHTML = pageHead('配额视图', '物理配额与应用配额两套账本。', `<button class="btn" onclick="syncReconcile()">⟳ 立即对账</button><button class="btn btn-primary" onclick="openOversellModal()">⚙ 授信超卖配置</button>`) + `
+    <div class="card"><div class="card-h"><h3>物理配额视图</h3><span class="sub">总量 = 占用 + 锁定 + 可用</span></div><div class="card-b table-wrap"><table class="tbl-fixed">
+      <colgroup><col style="width:13%"><col style="width:10%"><col style="width:8%"><col style="width:8%"><col style="width:8%"><col style="width:8%"><col style="width:18%"><col style="width:27%"></colgroup>
       <thead><tr><th>卡型</th><th>健康设备</th><th>总量</th><th>占用</th><th>锁定</th><th>可用</th><th>资源占用率</th><th>授信占用 / 可授信上限</th></tr></thead><tbody>
       ${qv.rows.map((r) => {
         const pct = r.total ? Math.round((r.used + r.locked) / r.total * 100) : 0;
         const cpct = Math.min(100, r.credit_percent || 0);
-        return `<tr><td><b>${h(r.gpu_type)}</b></td><td>${r.healthy_devices}</td><td><b>${r.total}</b></td><td>${r.used}</td><td>${r.locked}</td><td>${r.available}</td>
+        return `<tr><td><span class="linkish" title="筛选该卡型的节点与设备" onclick="filterOps('${h(r.gpu_type)}')">${h(r.gpu_type)}</span></td><td>${r.healthy_devices}</td><td><b>${r.total}</b></td><td>${r.used}</td><td>${r.locked}</td><td>${r.available}</td>
           <td style="min-width:130px">${pct}%<div class="bar ${pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : ''}"><i style="width:${pct}%"></i></div></td>
           <td style="min-width:170px">${r.credit_used} / ${r.credit_capacity} 卡（${r.credit_percent}%）<div class="bar ${cpct >= 95 ? 'bad' : cpct >= 80 ? 'warn' : ''}"><i style="width:${cpct}%"></i></div></td></tr>`;
       }).join('') || emptyRow(8)}
       </tbody></table></div></div>
-    <div class="card"><div class="card-h"><h3>应用配额视图</h3><span class="sub">上限 / 常驻保障 / 占用 / 可用 · 回收走「冻结 → 排空 → 回收」</span></div><div class="card-b table-wrap"><table>
+    <div class="card"><div class="card-h"><h3>应用配额视图</h3><span class="sub">上限 / 常驻保障 / 占用 / 可用</span></div><div class="card-b table-wrap"><table class="tbl-fixed">
+      <colgroup><col style="width:17%"><col style="width:9%"><col style="width:10%"><col style="width:7%"><col style="width:9%"><col style="width:7%"><col style="width:7%"><col style="width:12%"><col style="width:10%"><col style="width:12%"></colgroup>
       <thead><tr><th>应用</th><th>类型</th><th>卡型</th><th>上限</th><th>常驻保障</th><th>占用</th><th>可用</th><th>有效期至</th><th>状态</th><th>操作</th></tr></thead><tbody>
-      ${appQuotas.map((q) => `<tr><td>${h(q.app)}</td><td>${TYPE_LABEL[q.app_type] || q.app_type}</td><td>${h(q.gpu_type)}</td><td>${q.limit_total}</td><td>${q.reserved}</td><td>${q.used}</td><td>${q.available}</td><td>${q.valid_until || '—'}</td><td>${badge(...(QSTATE[q.state] || [q.state, 'b-muted']))}</td>
+      ${appQuotas.map((q) => `<tr><td title="${h(q.app)}">${h(q.app)}</td><td>${TYPE_LABEL[q.app_type] || q.app_type}</td><td>${h(q.gpu_type)}</td><td>${q.limit_total}</td><td>${q.reserved}</td><td>${q.used}</td><td>${q.available}</td><td>${q.valid_until || '—'}</td><td>${badge(...(QSTATE[q.state] || [q.state, 'b-muted']))}</td>
         <td>${['active', 'notifying', 'frozen'].includes(q.state) ? `<button class="btn btn-sm btn-danger" onclick="reclaimApp(${q.app_id}, '${q.gpu_type}')">收回</button>` : '—'}</td></tr>`).join('') || emptyRow(10)}
       </tbody></table></div></div>
-    <div class="card"><div class="card-h"><h3>硬件资源台账与故障</h3><span class="sub">每 60s 自动对账发现 · 管理员确认纳管 · 故障先隔离后收敛</span></div><div class="card-b">
-      <div class="table-wrap"><table>
-        <thead><tr><th>节点</th><th>卡型</th><th>状态</th><th>设备分布</th><th>最近心跳</th><th>操作</th></tr></thead><tbody>
-        ${nodes.map((n) => `<tr><td><b>${h(n.name)}</b></td><td>${h(n.gpu_type)}</td><td>${badge(...(NSTATE[n.state] || [n.state, 'b-muted']))}</td>
-          <td>${Object.entries(n.device_states).map(([s, c]) => `${badge((DSTATE[s] || [s, 'b-muted'])[0], (DSTATE[s] || [s, 'b-muted'])[1])} ×${c}`).join(' ') || '<span class="muted">无设备</span>'}</td><td>${fmt(n.last_heartbeat)}</td>
-          <td>${n.state === 'pending' ? `<button class="btn btn-sm btn-primary" onclick="nodeAction('${h(n.name)}','admit')">纳入资源池</button>` : ''}
-              ${n.state === 'active' ? `<button class="btn btn-sm" onclick="nodeAction('${h(n.name)}','cordon')">停止分配（维护）</button>` : ''}
-              ${['active', 'maintenance', 'offline', 'pending'].includes(n.state) ? `<button class="btn btn-sm btn-danger" onclick="nodeAction('${h(n.name)}','remove')">下架</button>` : ''}</td></tr>`).join('') || emptyRow(6)}
-      </tbody></table></div>
-      <div class="table-wrap mt12"><table>
-        <thead><tr><th>节点</th><th>序号</th><th>卡型</th><th>UUID</th><th>状态</th><th>故障码</th><th>操作</th></tr></thead><tbody>
-        ${devices.map((d) => `<tr><td>${h(d.node_name)}</td><td>${d.device_index}</td><td>${h(d.gpu_type)}</td><td class="mono">${h(d.uuid)}</td><td>${badge(...(DSTATE[d.state] || [d.state, 'b-muted']))}</td><td>${h(d.fault_code || '—')}</td>
-          <td>${['healthy', 'suspect'].includes(d.state) ? `<button class="btn btn-sm btn-danger" onclick="deviceAction(${d.id},'isolate')">隔离</button>` : ''}
-              ${['isolated', 'maintenance', 'suspect', 'offline'].includes(d.state) ? `<button class="btn btn-sm" onclick="deviceAction(${d.id},'restore')">回池</button>` : ''}</td></tr>`).join('') || emptyRow(7)}
-      </tbody></table></div>
-    </div></div>
-    <div class="card"><div class="card-h"><h3>最近资源事件</h3><span class="sub">自动迁移写 resource_event，管理员操作另写 audit</span></div><div class="card-b table-wrap"><table>
-      <thead><tr><th>时间</th><th>类型</th><th>节点</th><th>操作者</th><th>明细</th></tr></thead><tbody>
-      ${events.map((e) => `<tr><td>${fmt(e.created_at)}</td><td>${badge(e.type, e.type === 'admit' || e.type === 'restore' ? 'b-ok' : e.type === 'isolate' || e.type === 'remove' || e.type === 'fault' ? 'b-bad' : 'b-info')}</td><td>${h(e.node_name || '—')}</td><td>${h(e.actor)}</td><td class="mono small">${h(JSON.stringify(e.detail))}</td></tr>`).join('') || emptyRow(5)}
-      </tbody></table></div></div>`;
+    ${filterBar}
+    <div class="card"><div class="card-h"><h3>节点运维</h3><span class="sub">纳管 / 停止分配 / 下架 / 上架</span></div><div class="card-b table-wrap"><table class="tbl-fixed">
+      <colgroup><col style="width:18%"><col style="width:12%"><col style="width:11%"><col style="width:24%"><col style="width:17%"><col style="width:18%"></colgroup>
+      <thead><tr><th>节点</th><th>卡型</th><th>状态</th><th>设备分布</th><th>最近心跳</th><th>操作</th></tr></thead><tbody>
+      ${nodeRows}
+      </tbody></table></div></div>
+    <div class="card"><div class="card-h"><h3>物理卡运维</h3><span class="sub">按物理卡（UUID）逐张运维 · 纳入 / 隔离 / 回池</span></div><div class="card-b">
+      <div class="table-wrap"><table class="tbl-fixed">
+      <colgroup><col style="width:16%"><col style="width:6%"><col style="width:11%"><col style="width:29%"><col style="width:10%"><col style="width:12%"><col style="width:16%"></colgroup>
+      <thead><tr><th>节点</th><th>序号</th><th>卡型</th><th>UUID</th><th>状态</th><th>故障码</th><th>操作</th></tr></thead><tbody>
+      ${deviceRows}
+      </tbody></table></div>${devicePager}</div></div>`;
 }
+// 卡型钻取：配额视图内筛选该卡型的节点与设备
+function filterOps(gpuType) { S.opsFilter = gpuType; S.devPage = 1; render(); }
+function clearOpsFilter() { S.opsFilter = ''; S.devPage = 1; render(); }
+function setDevPage(page) { S.devPage = page; render(); }
+function setDevPageSize(size) { S.devPageSize = Number(size) || 10; S.devPage = 1; render(); }
 function openOversellModal() {
   const qv = S.cache.qv;
   modal('授信层超卖配置', `<div class="note">授信层系数只约束「已审批应用配额上限之和」；运行时任务锁定仍受物理余量硬约束，<b>物理层任何情况下禁止超卖</b>。修改仅影响新审批申请，不追溯已生效配额，并写入审计日志。</div>
@@ -623,21 +679,49 @@ async function syncReconcile() {
   try {
     const r = await api('POST', '/cp/resources/reconcile');
     if (!r.ok) { toast('对账跳过（监控源不可达，按 L4 保护规则不摘卡）：' + r.reason); return; }
-    toast(`对账完成：扫描 ${r.devices_seen} 张设备，变化 ${r.changes.length} 项`); render();
+    toast(`对账完成：扫描 ${r.devices_seen} 张设备，变化 ${r.changes.length} 项，配额视图已同步`); render();
   } catch (e) { toast(e.message); }
 }
 async function nodeAction(name, action) {
-  const tips = { admit: '确认验收通过并纳入资源池？物理总量将增加，等待任务自动出队。', cordon: '停止分配并置维护？该节点设备将退出总量，在途任务会被中断并归还配额。', remove: '确认下架节点？节点设备将退役并移出资源池。' };
-  if (!confirm(tips[action])) return;
-  try { const r = await api('POST', `/cp/resources/nodes/${encodeURIComponent(name)}/${action}`); toast(action === 'admit' ? '节点已纳入资源池' : `操作完成${r.interrupted ? '，中断任务 ' + r.interrupted + ' 个' : ''}`); render(); } catch (e) { toast(e.message); }
+  const cfg = {
+    admit:  { title: '纳管节点', confirmText: '确认纳入', danger: false, desc: `将节点 <b>${h(name)}</b> 验收通过并纳入资源池。`, impacts: ['物理总量增加，等待中的任务自动出队', '操作写入审计日志，可随时回退'] },
+    cordon: { title: '停止分配（维护）', confirmText: '确认停止分配', danger: true, desc: `将节点 <b>${h(name)}</b> 置为维护状态。`, impacts: ['该节点设备退出可分配总量', '在途任务会被中断并归还配额，排队任务重新调度', '操作写入审计日志'] },
+    remove: { title: '下架节点', confirmText: '确认下架', danger: true, desc: `将节点 <b>${h(name)}</b> 下架退役。`, impacts: ['节点设备退役并移出资源池', '在途任务会被中断并归还配额', '操作写入审计日志，可随时重新上架'] },
+    relist: { title: '上架节点', confirmText: '确认上架', danger: false, desc: `将已下架节点 <b>${h(name)}</b> 重新上架并加入资源池。`, impacts: ['节点及其名下物理卡恢复健康并重新计入总量', '等待中的任务可重新调度到该节点', '操作写入审计日志'] },
+  };
+  const c = cfg[action];
+  confirmAction({ ...c, onConfirm: async () => {
+    try {
+      const r = await api('POST', `/cp/resources/nodes/${encodeURIComponent(name)}/${action}`);
+      const msg = action === 'admit' ? '节点已纳入资源池'
+        : action === 'relist' ? `节点已上架${r.restored ? '，恢复 ' + r.restored + ' 张物理卡' : ''}`
+        : `操作完成${r.interrupted ? '，中断任务 ' + r.interrupted + ' 个' : ''}`;
+      toast(msg + '，配额总量已同步'); render();
+    } catch (e) { toast(e.message); }
+  }});
 }
 async function deviceAction(id, action) {
-  if (!confirm(action === 'isolate' ? '确认隔离该设备？总量减 1，受影响任务会被中断并归还配额。' : '确认设备修复完成并回池？总量将恢复。')) return;
-  try { const r = await api('POST', `/cp/resources/devices/${id}/${action}`); toast(action === 'isolate' ? `设备已隔离${r.interrupted ? '，中断任务 ' + r.interrupted + ' 个' : ''}` : '设备已回池'); render(); } catch (e) { toast(e.message); }
+  const isIsolate = action === 'isolate';
+  confirmAction({
+    title: isIsolate ? '隔离故障物理卡' : '物理卡回池',
+    confirmText: isIsolate ? '确认隔离' : '确认回池',
+    danger: isIsolate,
+    desc: isIsolate ? '将该物理卡标记为故障并隔离。' : '确认物理卡已修复并恢复分配。',
+    impacts: isIsolate ? ['该卡退出总量（减 1 卡），不再参与调度', '受影响任务会被中断并归还配额', '保留故障记录，修复后可在物理卡运维中回池'] : ['该卡恢复健康并重新计入总量', '等待中的任务可重新调度到该卡', '操作写入审计日志'],
+    onConfirm: async () => {
+      try { const r = await api('POST', `/cp/resources/devices/${id}/${action}`); toast((isIsolate ? `物理卡已隔离${r.interrupted ? '，中断任务 ' + r.interrupted + ' 个' : ''}` : '物理卡已回池') + '，配额总量已同步'); render(); } catch (e) { toast(e.message); }
+    },
+  });
 }
 async function reclaimApp(appId, gpuType) {
-  if (!confirm(`确认收回该应用 ${gpuType} 配额？将冻结新任务、清理排队、排空在途后回收。`)) return;
-  try { await api('POST', `/cp/apps/${appId}/quota/reclaim`, { gpu_type: gpuType }); toast('已启动回收：冻结 → 排空 → 回收'); render(); } catch (e) { toast(e.message); }
+  confirmAction({
+    title: '收回应用配额', confirmText: '确认收回', danger: true,
+    desc: `收回该应用的 <b>${h(gpuType)}</b> 配额。`,
+    impacts: ['冻结新任务提交，清理排队中的任务', '等待在途任务自然排空后回收（不强制中断）', '回收后物理可用量增加，操作写入审计日志'],
+    onConfirm: async () => {
+      try { await api('POST', `/cp/apps/${appId}/quota/reclaim`, { gpu_type: gpuType }); toast('已启动回收：冻结 → 排空 → 回收'); render(); } catch (e) { toast(e.message); }
+    },
+  });
 }
 
 async function pageQueues() {
@@ -649,7 +733,7 @@ async function pageQueues() {
       ${list.map((r, i) => `<tr><td>${i + 1}</td><td class="mono">#${r.task_id}</td><td>${h(r.app_name)}</td><td>${h(r.user_name)}</td><td>${TASK_LABEL[r.task_type] || r.task_type}</td><td>${h(r.gpu_type)}</td><td>${r.required_gpu} 卡</td><td>${fmt(r.enqueue_at)}</td></tr>`).join('') || emptyRow(8, '队列为空')}
       </tbody></table></div></div>`;
   };
-  $('view').innerHTML = pageHead('队列管理', '两级队列：应用内队列（应用上限不足）+ 物理池全局队列（物理余量不足）；worker 每 2 秒扫描队首，不设优先级、不支持插队。') + block('app', '应用内队列') + block('global', '全局队列');
+  $('view').innerHTML = pageHead('队列管理', '两级队列：应用内队列与物理池全局队列。') + block('app', '应用内队列') + block('global', '全局队列');
 }
 
 async function pageApproval() {
@@ -657,11 +741,11 @@ async function pageApproval() {
   S.cache.qreqs = qreqs; S.cache.areqs = areqs;
   const pendQ = qreqs.filter((r) => r.state === 'pending'), doneQ = qreqs.filter((r) => r.state !== 'pending');
   const pendA = areqs.filter((r) => r.state === 'pending'), doneA = areqs.filter((r) => r.state !== 'pending');
-  $('view').innerHTML = pageHead('审批管理', '两类待办：算力配额申请与业务系统 API 接入申请；接入申请通过后自动创建应用并颁发 AppKey / AppSecret（Secret 仅当次展示）。') + `
+  $('view').innerHTML = pageHead('审批管理', '算力配额申请与 API 接入申请待办。') + `
     <div class="card"><div class="card-h"><h3>待审批 · 算力配额申请</h3><span class="sub">通过时校验授信上限：Σ 生效上限 ≤ 健康总量 × (1−冗余) × 系数</span></div><div class="card-b table-wrap"><table>
       <thead><tr><th>编号</th><th>应用</th><th>类型 / 密级</th><th>申请上限</th><th>常驻保障</th><th>峰值依据</th><th>有效期</th><th>用途</th><th>提交人</th><th>操作</th></tr></thead><tbody>
-      ${pendQ.map((r) => `<tr><td class="mono">#${r.id}</td><td><b>${h(r.app_name)}</b></td><td>${TYPE_LABEL[r.app_type] || r.app_type} · ${h(r.sec_level)}</td><td>${r.gpu_type} × ${r.limit_total} 卡</td><td>${r.reserved}</td><td>${r.peak_basis} 卡</td><td>${r.valid_months} 个月</td><td class="small">${h(r.purpose || '—')}</td><td>${h(r.owner_name)}</td>
-        <td><button class="btn btn-sm btn-primary" onclick="openApproveQuota(${r.id})">通过</button> <button class="btn btn-sm btn-danger" onclick="openRejectModal('quota',${r.id})">驳回</button></td></tr>`).join('') || emptyRow(10, '暂无待审批算力申请')}
+      ${pendQ.map((r) => { const off = r.app_state && r.app_state !== 'active'; return `<tr><td class="mono">#${r.id}</td><td><b>${h(r.app_name)}</b> ${off ? '<span class="badge b-muted">已停用</span>' : ''}</td><td>${TYPE_LABEL[r.app_type] || r.app_type} · ${h(r.sec_level)}</td><td>${r.gpu_type} × ${r.limit_total} 卡</td><td>${r.reserved}</td><td>${r.peak_basis} 卡</td><td>${r.valid_months} 个月</td><td class="small">${h(r.purpose || '—')}</td><td>${h(r.owner_name)}</td>
+        <td>${off ? '<button class="btn btn-sm" disabled title="应用已停用，不能通过该申请，请驳回">通过</button>' : `<button class="btn btn-sm btn-primary" onclick="openApproveQuota(${r.id})">通过</button>`} <button class="btn btn-sm btn-danger" onclick="openRejectModal('quota',${r.id})">驳回</button></td></tr>`; }).join('') || emptyRow(10, '暂无待审批算力申请')}
       </tbody></table></div></div>
     <div class="card"><div class="card-h"><h3>待审批 · 应用接入申请</h3><span class="sub">业务系统 API 集成</span></div><div class="card-b table-wrap"><table>
       <thead><tr><th>编号</th><th>业务系统</th><th>申请人 / 部门</th><th>密级</th><th>申请的逻辑模型</th><th>IP 白名单</th><th>用途</th><th>操作</th></tr></thead><tbody>
@@ -681,6 +765,8 @@ async function pageApproval() {
 }
 function openApproveQuota(id) {
   const r = (S.cache.qreqs || []).find((x) => x.id === id);
+  if (!r) return;
+  if (r.app_state && r.app_state !== 'active') { toast('应用已停用，不能通过该算力申请，请驳回'); return; }
   modal('通过算力申请', `<div class="kv"><span class="k">应用</span><span class="v">${h(r.app_name)}</span></div>
     <div class="kv"><span class="k">申请</span><span class="v">${h(r.gpu_type)} 上限 ${r.limit_total} 卡（峰值依据 ${r.peak_basis} 卡，${r.valid_months} 个月）</span></div>
     <div class="kv"><span class="k">常驻保障</span><span class="v">${r.reserved} 卡</span></div>
@@ -721,42 +807,128 @@ async function doApproveAccess(id) {
 async function pageRoutes() {
   const data = await api('GET', '/cp/routes');
   S.cache.routes = data.rules;
-  $('view').innerHTML = pageHead('模型路由配置', '静态策略路由：逻辑模型名 → 候选物理后端（优先级 / least-loaded）→ fallback 链；密级约束在网关强制校验，一期不做基于请求内容的动态模型选择。') + `
+  $('view').innerHTML = pageHead('模型路由配置', '逻辑模型名到候选物理后端的静态路由与 fallback 链。', `<button class="btn btn-primary" onclick="go('routes/new')">＋ 新增路由</button>`) + `
     <div class="card"><div class="card-h"><h3>逻辑模型路由规则</h3><span class="sub">变更全量渲染、原子下发到 LiteLLM</span></div><div class="card-b table-wrap"><table>
       <thead><tr><th>逻辑模型名</th><th>适用任务</th><th>密级上限</th><th>候选后端（按优先级）</th><th>fallback 链</th><th>状态</th><th>操作</th></tr></thead><tbody>
-      ${data.rules.map((r) => `<tr><td><b class="mono">${h(r.logical_model)}</b></td><td>${h(r.task_type)}</td><td>${CLEARANCE[r.max_clearance] || r.max_clearance}</td>
-        <td>${(r.candidates || []).map((c) => `<span class="badge b-info mono" style="margin:1px">${h(c.backend_id)} · P${c.priority}</span>`).join(' ')}</td>
+      ${data.rules.map((r) => `<tr><td><b class="mono">${h(r.logical_model)}</b></td><td>${h(r.task_type === 'all' ? '全部任务' : (TASK_LABEL[r.task_type] || r.task_type))}</td><td>${CLEARANCE[r.max_clearance] || r.max_clearance}</td>
+        <td>${(r.candidates || []).slice().sort((a, b) => (a.priority || 99) - (b.priority || 99)).map((c) => `<span class="badge b-info mono" style="margin:1px">${h(c.backend_id)} · P${h(c.priority)} · W${h(c.weight)}</span>`).join(' ')}</td>
         <td class="mono small">${h((r.fallback || []).join(', ') || '—')}</td><td>${badge(r.enabled ? '启用' : '停用', r.enabled ? 'b-ok' : 'b-muted')}</td>
-        <td><button class="btn btn-sm" onclick="openRouteEdit('${h(r.logical_model)}')">编辑</button></td></tr>`).join('') || emptyRow(7)}
+        <td><button class="btn btn-sm" onclick="go('routes/edit/${encodeURIComponent(r.logical_model)}')">编辑</button></td></tr>`).join('') || emptyRow(7)}
       </tbody></table></div></div>
     <div class="card"><div class="card-h"><h3>物理后端注册表</h3><span class="sub">模型部署成功后自动追加</span></div><div class="card-b table-wrap"><table>
       <thead><tr><th>后端 ID</th><th>物理模型</th><th>芯片</th><th>运行时</th><th>服务地址</th><th>密级上限</th><th>健康状态</th></tr></thead><tbody>
       ${data.backends.map((b) => `<tr><td class="mono">${h(b.backend_id)}</td><td>${h(b.model_name)}</td><td>${h(b.chip_type)}</td><td>${h(b.runtime)}</td><td class="mono small">${h(b.endpoint)}</td><td>${CLEARANCE[b.max_clearance] || b.max_clearance}</td><td>${badge(b.health, b.health === 'healthy' ? 'b-ok' : b.health === 'degraded' ? 'b-warn' : 'b-bad')}</td></tr>`).join('') || emptyRow(7)}
       </tbody></table></div></div>`;
 }
-function openRouteEdit(lm) {
-  const r = S.cache.routes.find((x) => x.logical_model === lm);
-  modal('编辑路由 · ' + lm, `
-    <div class="row2"><div class="field"><label>适用任务类型</label><input id="rType" value="${h(r.task_type)}"></div>
-    <div class="field"><label>最大密级</label><select id="rClr"><option value="1" ${r.max_clearance === 1 ? 'selected' : ''}>内部</option><option value="2" ${r.max_clearance === 2 ? 'selected' : ''}>秘密</option></select></div></div>
-    <div class="field"><label>候选后端（JSON 数组：backend_id / priority / weight）</label><textarea id="rCands" class="mono" style="min-height:120px">${h(JSON.stringify(r.candidates || [], null, 2))}</textarea></div>
-    <div class="field"><label>fallback 链（JSON 字符串数组）</label><textarea id="rFb" class="mono">${h(JSON.stringify(r.fallback || []))}</textarea></div>
-    <div class="field"><label>启用状态</label><select id="rEnabled"><option value="true" ${r.enabled ? 'selected' : ''}>启用</option><option value="false" ${!r.enabled ? 'selected' : ''}>停用</option></select></div>
-    <div class="note mb0">选择后网关按密级过滤（请求密级 ≤ 逻辑模型上限且 ≤ 后端上限）、健康状态过滤，候选按 priority 升序选择，失败走 fallback 链。</div>`,
-    `<button class="btn" onclick="closeModal()">取消</button><button class="btn btn-primary" onclick="saveRoute('${h(lm)}')">保存并下发</button>`, true);
+
+function routeBackendLabel(b) {
+  const st = b.health === 'healthy' ? '健康' : b.health === 'degraded' ? '降级' : '离线';
+  return `${b.backend_id} · ${b.model_name} · ${b.chip_type} · ${CLEARANCE[b.max_clearance] || b.max_clearance} · ${st}`;
 }
-async function saveRoute(lm) {
+function routeBackendOptions(selected) {
+  return `<option value="">请选择物理后端</option>` + (S.cache.backends || []).map((b) => `<option value="${h(b.backend_id)}" ${b.backend_id === selected ? 'selected' : ''}>${h(routeBackendLabel(b))}</option>`).join('');
+}
+function routeCandRow(c = {}) {
+  return `<div class="rrow rgrid cand-grid">
+    <select class="rc-backend" aria-label="物理后端">${routeBackendOptions(c.backend_id || '')}</select>
+    <input type="number" class="rc-priority" min="1" max="99" step="1" value="${Number(c.priority || 1)}" aria-label="优先级" title="优先级，数字越小越先尝试">
+    <input type="number" class="rc-weight" min="1" max="100" step="1" value="${Number(c.weight || 100)}" aria-label="权重" title="权重 1–100">
+    <button type="button" class="btn btn-sm" onclick="this.closest('.rrow').remove()">移除</button>
+  </div>`;
+}
+function routeFbRow(f = {}) {
+  const bid = typeof f === 'string' ? f : (f.backend_id || '');
+  return `<div class="rrow rgrid fb-grid">
+    <select class="rb-backend" aria-label="fallback 后端">${routeBackendOptions(bid)}</select>
+    <button type="button" class="btn btn-sm" title="上移" onclick="routeMoveRow(this,-1)">↑</button>
+    <button type="button" class="btn btn-sm" title="下移" onclick="routeMoveRow(this,1)">↓</button>
+    <button type="button" class="btn btn-sm" onclick="this.closest('.rrow').remove()">移除</button>
+  </div>`;
+}
+window.routeAddCand = () => $('candRows').insertAdjacentHTML('beforeend', routeCandRow({}));
+window.routeAddFb = () => $('fbRows').insertAdjacentHTML('beforeend', routeFbRow({}));
+window.routeMoveRow = (btn, dir) => {
+  const row = btn.closest('.rrow');
+  const sib = dir < 0 ? row.previousElementSibling : row.nextElementSibling;
+  if (!sib) return;
+  if (dir < 0) row.parentNode.insertBefore(row, sib); else row.parentNode.insertBefore(sib, row);
+};
+
+async function pageRouteForm() {
+  const route = currentRoute();
+  const isNew = route === 'routes/new';
+  const lm = isNew ? '' : decodeURIComponent(route.slice('routes/edit/'.length));
+  const data = await api('GET', '/cp/routes');
+  S.cache.routes = data.rules;
+  S.cache.backends = data.backends || [];
+  const rule = isNew ? null : S.cache.routes.find((x) => x.logical_model === lm);
+  if (!isNew && !rule) { toast('路由规则不存在'); go('routes'); return; }
+  const r = rule || { task_type: 'all', max_clearance: 2, candidates: [{}], fallback: [], enabled: true };
+  const taskOpts = [['all', '全部任务'], ['inference', TASK_LABEL.inference], ['kb_qa', TASK_LABEL.kb_qa], ['agent', TASK_LABEL.agent], ['training', TASK_LABEL.training]]
+    .map(([v, label]) => `<option value="${v}" ${r.task_type === v ? 'selected' : ''}>${h(label)}</option>`).join('');
+  const cands = (r.candidates && r.candidates.length) ? r.candidates : [{}];
+  $('view').innerHTML = pageHead(isNew ? '新增路由规则' : '编辑路由规则',
+    isNew ? '创建逻辑模型到物理后端的路由与 fallback 链，保存后立即生效。' : `修改逻辑模型 ${lm} 的后端候选与回退顺序。`,
+    `<button class="btn" onclick="go('routes')">← 返回列表</button>`) + `
+    <div class="card" style="max-width:960px"><div class="card-h"><h3>基本信息</h3><span class="sub">逻辑模型名创建后不可修改</span></div><div class="card-b">
+      <div class="row3">
+        <div class="field"><label>逻辑模型名</label><input id="rfName" value="${h(lm)}" ${isNew ? '' : 'disabled'} placeholder="例如：general-chat" autocomplete="off"><div class="hint">2–64 位字母、数字、点、下划线或连字符</div></div>
+        <div class="field"><label>适用任务类型</label><select id="rfType">${taskOpts}</select></div>
+        <div class="field"><label>最大密级</label><select id="rfClr"><option value="1" ${r.max_clearance === 1 ? 'selected' : ''}>内部</option><option value="2" ${r.max_clearance === 2 ? 'selected' : ''}>秘密</option></select></div>
+      </div>
+      <div class="row3">
+        <div class="field"><label>启用状态</label><select id="rfEnabled"><option value="true" ${r.enabled ? 'selected' : ''}>启用</option><option value="false" ${!r.enabled ? 'selected' : ''}>停用</option></select></div>
+      </div>
+    </div></div>
+    <div class="card" style="max-width:960px"><div class="card-h"><h3>候选后端</h3><span class="sub">按优先级升序依次尝试，至少配置 1 个</span></div><div class="card-b">
+      <div class="rgrid cand-grid rgrid-head"><span>物理后端</span><span>优先级</span><span>权重</span><span></span></div>
+      <div id="candRows">${cands.map((c) => routeCandRow(c)).join('')}</div>
+      <button type="button" class="btn btn-sm" onclick="routeAddCand()">＋ 添加候选后端</button>
+    </div></div>
+    <div class="card" style="max-width:960px"><div class="card-h"><h3>fallback 链</h3><span class="sub">候选后端均不可用时按顺序尝试，可留空</span></div><div class="card-b">
+      <div class="rgrid fb-grid rgrid-head"><span>物理后端</span><span></span><span></span><span></span></div>
+      <div id="fbRows">${(r.fallback || []).map((f) => routeFbRow(f)).join('')}</div>
+      <button type="button" class="btn btn-sm" onclick="routeAddFb()">＋ 添加 fallback 后端</button>
+    </div></div>
+    <div class="note" style="max-width:960px">网关按请求密级过滤（请求密级 ≤ 逻辑模型上限且 ≤ 后端上限）、健康状态过滤；候选按优先级升序选择，失败后按 fallback 顺序回退。变更全量渲染、原子下发到 LiteLLM。</div>
+    <div style="display:flex;gap:8px;max-width:960px;margin-top:12px">
+      <button class="btn btn-primary" onclick="saveRouteForm()">${isNew ? '保存并创建' : '保存并下发'}</button>
+      <button class="btn" onclick="go('routes')">取消</button>
+    </div>`;
+}
+
+async function saveRouteForm() {
   try {
-    const candidates = JSON.parse($('rCands').value);
-    const fallback = JSON.parse($('rFb').value);
-    await api('PUT', `/cp/routes/${encodeURIComponent(lm)}`, { task_type: $('rType').value.trim(), max_clearance: Number($('rClr').value), candidates, fallback, enabled: $('rEnabled').value === 'true' });
-    closeModal(); toast('路由规则已更新并下发'); render();
-  } catch (e) { toast(e.message.includes('JSON') ? 'JSON 格式不正确：' + e.message : e.message); }
+    const route = currentRoute();
+    const isNew = route === 'routes/new';
+    const lm = isNew ? $('rfName').value.trim() : decodeURIComponent(route.slice('routes/edit/'.length));
+    if (!lm) throw new Error('请填写逻辑模型名');
+    const candRows = [...document.querySelectorAll('#candRows .rrow')];
+    if (!candRows.length) throw new Error('请至少添加一个候选后端');
+    const candidates = candRows.map((row) => ({
+      backend_id: row.querySelector('.rc-backend').value,
+      priority: Number(row.querySelector('.rc-priority').value),
+      weight: Number(row.querySelector('.rc-weight').value),
+    }));
+    if (candidates.some((c) => !c.backend_id)) throw new Error('请为每个候选行选择物理后端');
+    if (candidates.some((c) => !Number.isInteger(c.priority) || c.priority < 1 || c.priority > 99)) throw new Error('优先级需为 1–99 的整数');
+    if (candidates.some((c) => !Number.isInteger(c.weight) || c.weight < 1 || c.weight > 100)) throw new Error('权重需为 1–100 的整数');
+    const fallback = [...document.querySelectorAll('#fbRows .rrow')].map((row) => row.querySelector('.rb-backend').value).filter(Boolean);
+    const payload = { task_type: $('rfType').value, max_clearance: Number($('rfClr').value), candidates, fallback, enabled: $('rfEnabled').value === 'true' };
+    if (isNew) {
+      await api('POST', '/cp/routes', { logical_model: lm, ...payload });
+      toast('路由规则已新增并下发');
+    } else {
+      await api('PUT', `/cp/routes/${encodeURIComponent(lm)}`, payload);
+      toast('路由规则已更新并下发');
+    }
+    go('routes');
+  } catch (e) { toast(e.message); }
 }
 
 async function pageUsers() {
   const users = await api('GET', '/cp/users');
-  $('view').innerHTML = pageHead('用户与部门', '一期保留 OIDC 抽象与最小用户表，用户归属部门、密级标签与 virtual key；部门仅用于用量归属。') + `
+  $('view').innerHTML = pageHead('用户与部门', '用户、部门、密级标签与 virtual key。') + `
     <div class="card"><div class="card-b table-wrap"><table>
       <thead><tr><th>ID</th><th>用户名</th><th>姓名</th><th>角色</th><th>部门</th><th>密级标签</th><th>virtual key</th></tr></thead><tbody>
       ${users.map((u) => `<tr><td class="mono">${u.id}</td><td class="mono">${h(u.username)}</td><td>${h(u.display_name)}</td><td>${badge(u.role === 'admin' ? '管理员' : '普通用户', u.role === 'admin' ? 'b-info' : 'b-muted')}</td><td>${h(u.dept_name)}</td><td>${badge(u.sec_level, u.sec_level === '秘密' ? 'b-bad' : 'b-info')}</td><td class="mono small">${h(u.virtual_key)}</td></tr>`).join('')}

@@ -104,6 +104,17 @@ tbody tr:hover{background:#fafcff}
 @keyframes pop{from{transform:scale(.97);opacity:.6}to{transform:scale(1);opacity:1}}
 .toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,20px);background:#0f172a;color:#fff;padding:9px 16px;border-radius:8px;font-size:12.3px;opacity:0;pointer-events:none;transition:.22s;z-index:200;max-width:70vw;box-shadow:0 8px 24px rgba(0,0,0,.22)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
+/* 关联跳转：统计卡/说明内可点击，样式克制、语义明确 */
+.linkish{color:var(--brand);cursor:pointer;font-weight:600;white-space:nowrap}
+.linkish:hover{color:var(--brand-3);text-decoration:underline}
+.rel-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--brand-2);border:1px solid #dbeafe;border-radius:8px;padding:8px 12px;font-size:12px;color:#1e40af;margin-bottom:14px}
+.rel-bar .rel-txt{flex:1;min-width:180px}
+.rel-bar .btn{padding:4px 10px;font-size:11.5px}
+/* 企业级危险操作确认弹窗 */
+.ca-label{font-size:11.5px;color:var(--muted);font-weight:600;margin:2px 0 6px}
+.ca-list{margin:0 0 10px;padding-left:20px;font-size:12.3px;color:var(--text);line-height:1.85}
+.ca-list li{margin:0}
+.ca-warn{background:var(--bad-bg);border:1px solid #fecaca;color:var(--bad);border-radius:7px;padding:8px 11px;font-size:11.8px}
 .kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed #eef2f7;font-size:12.3px}
 .kv:last-child{border-bottom:none}
 .kv .k{color:var(--muted)}
@@ -151,3 +162,29 @@ tbody tr:hover{background:#fafcff}
 .mon-usage-bar > i{display:block;height:100%;background:linear-gradient(90deg,#34d399,#059669)}
 .logo.brand-logo{background:#fff;padding:5px;overflow:hidden;box-shadow:0 3px 10px rgba(37,99,235,.28)}
 .logo.brand-logo img{width:100%;height:100%;display:block;object-fit:contain}
+
+/* 表格斑马纹与分页（平台页面；监控原生复刻页使用 hu-table 自己的样式） */
+.table-wrap tbody tr:nth-child(even){background:#f8fafc}
+.table-wrap tbody tr:hover{background:#eff6ff}
+.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 2px 2px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.pager-ctrl{display:flex;align-items:center;gap:8px}
+.pager-ctrl select{height:28px;border:1px solid var(--border);border-radius:6px;background:#fff;color:var(--text);font-size:12px;font-family:inherit;padding:0 6px;cursor:pointer}
+.pager-btn{height:28px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:#fff;color:var(--text);font-size:12px;font-family:inherit;cursor:pointer}
+.pager-btn:hover:not(:disabled){border-color:var(--brand);color:var(--brand-3)}
+.pager-btn:disabled{color:#b6c0cf;cursor:not-allowed;background:#f8fafc}
+
+/* 固定列宽表格：翻页 / 筛选 / 增删行时列宽不随行内容变化 */
+.tbl-fixed{table-layout:fixed;min-width:960px}
+.tbl-fixed th,.tbl-fixed td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tbl-fixed td .badge{margin-right:3px}
+.tbl-fixed th:first-child,.tbl-fixed td:first-child{padding-left:12px}
+
+/* 模型路由结构化配置表单 */
+.rgrid{display:grid;gap:8px;align-items:center}
+.rgrid.cand-grid{grid-template-columns:minmax(0,1fr) 84px 84px 64px}
+.rgrid.fb-grid{grid-template-columns:minmax(0,1fr) 40px 40px 64px}
+.rgrid-head{font-size:11.5px;color:#64748b;font-weight:600;margin-bottom:6px}
+.rrow{margin-bottom:8px}
+.rrow input,.rrow select{width:100%;box-sizing:border-box;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:12.3px;font-family:inherit;background:#fff;color:var(--text);outline:none;height:32px}
+.rrow input:focus,.rrow select:focus{border-color:#93c5fd;box-shadow:0 0 0 2px rgba(59,130,246,.12)}
+.rrow .btn{width:100%;padding:5px 6px;height:32px;box-sizing:border-box}

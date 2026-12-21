@@ -1,13 +1,17 @@
 """HeteroFleet AI Compute Platform · 控制面服务（FastAPI）。"""
+import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, date
+from urllib.parse import parse_qs, quote
 
 import httpx
 from fastapi import FastAPI, Header, Request, Depends
@@ -23,7 +27,7 @@ from security import (new_app_key, new_app_secret, hash_secret, verify_secret,
                       mint_token, read_token, clearance_of, ip_allowed)
 from services import (ServiceError, TASK_TYPES, TASK_TYPE_LABEL, quota_view, app_quota_rows,
                       create_task, get_task, cancel_task, worker_tick, reconcile_tick,
-                      rebalance_after_capacity_drop, resolve_backend, oversell_config)
+                      rebalance_after_capacity_drop, resolve_backend, oversell_config, fetch_inventory)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(os.path.dirname(BASE_DIR), "web")
@@ -69,7 +73,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="HeteroFleet AI Compute Platform", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="HeteroFleet AI Compute Platform", version="2.12", lifespan=lifespan)
 
 
 @app.exception_handler(ServiceError)
@@ -244,6 +248,9 @@ def disable_app(app_id: int, admin=Depends(require_admin)):
         conn.execute("UPDATE app_credential SET state='disabled' WHERE app_id=%s", (app_id,))
         conn.execute("UPDATE task_queue SET status='CANCELLED' WHERE app_id=%s AND status='WAITING'", (app_id,))
         conn.execute("UPDATE task SET state='CANCELLED', error='应用已停用，排队任务清理', finished_at=NOW() WHERE app_id=%s AND state='PENDING'", (app_id,))
+        closed = conn.execute(
+            """UPDATE quota_request SET state='rejected', reviewer=%s, review_comment='应用已停用，申请自动关闭', reviewed_at=NOW()
+               WHERE app_id=%s AND state='pending'""", (admin["username"], app_id)).rowcount
         for aq in conn.execute("SELECT * FROM app_quota WHERE app_id=%s AND state IN ('active','notifying','frozen')", (app_id,)).fetchall():
             conn.execute("UPDATE app_quota SET state='draining' WHERE id=%s", (aq["id"],))
             inflight = conn.execute(
@@ -251,8 +258,8 @@ def disable_app(app_id: int, admin=Depends(require_admin)):
                    AND state IN ('QUOTA_LOCKED','PROVISIONING','ACTIVE')""", (app_id, aq["gpu_type"])).fetchone()["c"]
             if inflight == 0:
                 conn.execute("UPDATE app_quota SET state='expired', used=0 WHERE id=%s", (aq["id"],))
-        audit(conn, admin["username"], "DISABLE_APP", app_id)
-    return {"ok": True}
+        audit(conn, admin["username"], "DISABLE_APP", app_id, {"closed_quota_requests": closed})
+    return {"ok": True, "closed_requests": closed}
 
 
 # ---------------------------------------------------------------------------
@@ -288,10 +295,12 @@ def submit_quota_request(app_id: int, body: dict, user=Depends(current_user)):
             raise ServiceError("应用不存在", 404, "APP_NOT_FOUND")
         if user["role"] != "admin" and app_row["owner_id"] != user["id"]:
             raise ServiceError("只能为本人负责的应用提交申请", 403, "FORBIDDEN")
+        if app_row["state"] != "active":
+            raise ServiceError("应用已停用或归档，不能申请算力", 409, "APP_INACTIVE")
         if not conn.execute("SELECT 1 FROM quota WHERE gpu_type=%s", (gpu_type,)).fetchone():
             raise ServiceError("卡型不存在", 400, "BAD_GPU_TYPE")
-        if app_row["sec_level"] == "秘密" and gpu_type not in ("K100_AI", "Ascend910B"):
-            raise ServiceError("秘密级应用只能申请国产卡分区（K100_AI / Ascend910B）", 403, "CLEARANCE_DENIED")
+        if app_row["sec_level"] == "秘密" and gpu_type not in ("K100_AI", "Ascend910B", "MLU370"):
+            raise ServiceError("秘密级应用只能申请国产卡分区（K100_AI / Ascend910B / MLU370）", 403, "CLEARANCE_DENIED")
         if app_row["type"] != "knowledge_base" and reserved > 0:
             raise ServiceError("仅知识库类应用可申报常驻保障额度", 400, "BAD_RESERVED")
         req = conn.execute(
@@ -306,7 +315,7 @@ def submit_quota_request(app_id: int, body: dict, user=Depends(current_user)):
 @app.get("/cp/approval/requests")
 def approval_requests(state: str = None, admin=Depends(require_admin)):
     with db.conn_ctx() as conn:
-        sql = """SELECT r.*, a.name AS app_name, a.type AS app_type, a.sec_level, u.display_name AS owner_name, u.username AS owner_username
+        sql = """SELECT r.*, a.name AS app_name, a.type AS app_type, a.sec_level, a.state AS app_state, u.display_name AS owner_name, u.username AS owner_username
                  FROM quota_request r JOIN app a ON a.id=r.app_id JOIN users u ON u.id=a.owner_id WHERE 1=1"""
         params = []
         if state:
@@ -326,7 +335,9 @@ def approve_quota(req_id: int, body: dict = None, admin=Depends(require_admin)):
         if req["state"] != "pending":
             raise ServiceError("该申请已处理", 409, "REQ_HANDLED")
         app_row = conn.execute("SELECT * FROM app WHERE id=%s", (req["app_id"],)).fetchone()
-        if app_row["sec_level"] == "秘密" and req["gpu_type"] not in ("K100_AI", "Ascend910B"):
+        if not app_row or app_row["state"] != "active":
+            raise ServiceError("应用已停用或归档，不能通过该算力申请，请驳回", 409, "APP_INACTIVE")
+        if app_row["sec_level"] == "秘密" and req["gpu_type"] not in ("K100_AI", "Ascend910B", "MLU370"):
             raise ServiceError("秘密级应用只能使用国产卡分区", 403, "CLEARANCE_DENIED")
         ratio, reserved_pct = oversell_config(conn)
         q = conn.execute("SELECT * FROM quota WHERE gpu_type=%s", (req["gpu_type"],)).fetchone()
@@ -656,27 +667,108 @@ def list_routes(user=Depends(current_user)):
         return {"rules": rules, "backends": conn.execute("SELECT * FROM backend ORDER BY backend_id").fetchall()}
 
 
+ROUTE_TASK_TYPES = ("all",) + tuple(TASK_TYPES)
+LOGICAL_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
+
+
+def _route_name(raw):
+    lm = str(raw or "").strip()
+    if not lm:
+        raise ServiceError("请填写逻辑模型名", 400, "BAD_LOGICAL_MODEL")
+    if not LOGICAL_MODEL_RE.match(lm):
+        raise ServiceError("逻辑模型名需为 2–64 位字母、数字、点、下划线或连字符，且以字母或数字开头", 400, "BAD_LOGICAL_MODEL")
+    return lm
+
+
+def _route_candidates(conn, raw):
+    if not isinstance(raw, list) or not raw:
+        raise ServiceError("候选后端列表不能为空", 400, "BAD_CANDIDATES")
+    out, seen = [], set()
+    for c in raw:
+        if not isinstance(c, dict):
+            raise ServiceError("候选后端格式不正确", 400, "BAD_CANDIDATES")
+        bid = str(c.get("backend_id") or "").strip()
+        if not bid:
+            raise ServiceError("请为每个候选行选择物理后端", 400, "BAD_CANDIDATES")
+        if bid in seen:
+            raise ServiceError(f"候选后端重复: {bid}", 400, "BAD_CANDIDATES")
+        if not conn.execute("SELECT 1 FROM backend WHERE backend_id=%s", (bid,)).fetchone():
+            raise ServiceError(f"候选后端不存在: {bid}", 400, "BAD_CANDIDATES")
+        try:
+            pri = int(c.get("priority", 1))
+            weight = int(c.get("weight", 100))
+        except (TypeError, ValueError):
+            raise ServiceError("优先级与权重必须为整数", 400, "BAD_CANDIDATES")
+        if not (1 <= pri <= 99):
+            raise ServiceError("优先级取值范围 1–99", 400, "BAD_CANDIDATES")
+        if not (1 <= weight <= 100):
+            raise ServiceError("权重取值范围 1–100", 400, "BAD_CANDIDATES")
+        seen.add(bid)
+        out.append({"backend_id": bid, "priority": pri, "weight": weight})
+    return out
+
+
+def _route_fallback(conn, raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ServiceError("fallback 链须为后端 ID 列表", 400, "BAD_FALLBACK")
+    out = []
+    for x in raw:
+        bid = str(x or "").strip()
+        if not bid:
+            continue
+        if not conn.execute("SELECT 1 FROM backend WHERE backend_id=%s", (bid,)).fetchone():
+            raise ServiceError(f"fallback 后端不存在: {bid}", 400, "BAD_FALLBACK")
+        if bid not in out:
+            out.append(bid)
+    return out
+
+
+def _route_fields(conn, body, rule=None):
+    task_type = str(body.get("task_type", rule["task_type"] if rule else "all") or "all").strip() or "all"
+    if task_type not in ROUTE_TASK_TYPES:
+        raise ServiceError("适用任务类型取值：all / inference / kb_qa / agent / training", 400, "BAD_TASK_TYPE")
+    raw_clr = body.get("max_clearance", rule["max_clearance"] if rule else 2)
+    try:
+        max_clr = int(raw_clr)
+    except (TypeError, ValueError):
+        raise ServiceError("密级上限取值 1（内部）或 2（秘密）", 400, "BAD_CLEARANCE")
+    if max_clr not in (1, 2):
+        raise ServiceError("密级上限取值 1（内部）或 2（秘密）", 400, "BAD_CLEARANCE")
+    cands = _route_candidates(conn, body.get("candidates"))
+    fb = _route_fallback(conn, body.get("fallback", rule["fallback"] if rule else []))
+    enabled = bool(body.get("enabled", rule["enabled"] if rule else True))
+    return task_type, max_clr, cands, fb, enabled
+
+
+@app.post("/cp/routes")
+def create_route(body: dict, admin=Depends(require_admin)):
+    lm = _route_name(body.get("logical_model"))
+    with tx() as conn:
+        if conn.execute("SELECT 1 FROM route_rule WHERE logical_model=%s", (lm,)).fetchone():
+            raise ServiceError(f"逻辑模型名已存在: {lm}", 409, "ROUTE_EXISTS")
+        task_type, max_clr, cands, fb, enabled = _route_fields(conn, body)
+        conn.execute(
+            "INSERT INTO route_rule(logical_model, task_type, max_clearance, candidates, fallback, enabled) VALUES (%s,%s,%s,%s,%s,%s)",
+            (lm, task_type, max_clr, db.Jsonb(cands), db.Jsonb(fb), enabled))
+        audit(conn, admin["username"], "CREATE_ROUTE", lm,
+              {"task_type": task_type, "max_clearance": max_clr, "candidates": cands, "fallback": fb, "enabled": enabled})
+    return {"ok": True, "logical_model": lm}
+
+
 @app.put("/cp/routes/{logical_model}")
 def update_route(logical_model: str, body: dict, admin=Depends(require_admin)):
     with tx() as conn:
         rule = conn.execute("SELECT * FROM route_rule WHERE logical_model=%s FOR UPDATE", (logical_model,)).fetchone()
         if not rule:
             raise ServiceError("路由规则不存在", 404, "ROUTE_NOT_FOUND")
-        cands = body.get("candidates")
-        fb = body.get("fallback", rule["fallback"])
-        if not isinstance(cands, list) or not cands:
-            raise ServiceError("候选后端列表不能为空", 400, "BAD_CANDIDATES")
-        for c in cands:
-            if not isinstance(c, dict) or not conn.execute("SELECT 1 FROM backend WHERE backend_id=%s", (c.get("backend_id"),)).fetchone():
-                raise ServiceError(f"候选后端不存在: {c.get('backend_id') if isinstance(c, dict) else c}", 400, "BAD_CANDIDATES")
-        max_clr = int(body.get("max_clearance", rule["max_clearance"]))
-        if max_clr not in (1, 2):
-            raise ServiceError("密级上限取值 1（内部）或 2（秘密）", 400, "BAD_CLEARANCE")
+        task_type, max_clr, cands, fb, enabled = _route_fields(conn, body, rule)
         conn.execute(
             "UPDATE route_rule SET task_type=%s, max_clearance=%s, candidates=%s, fallback=%s, enabled=%s WHERE logical_model=%s",
-            (body.get("task_type", rule["task_type"]), max_clr, db.Jsonb(cands), db.Jsonb(fb),
-             bool(body.get("enabled", rule["enabled"])), logical_model))
-        audit(conn, admin["username"], "UPDATE_ROUTE", logical_model, {"candidates": cands, "fallback": fb})
+            (task_type, max_clr, db.Jsonb(cands), db.Jsonb(fb), enabled, logical_model))
+        audit(conn, admin["username"], "UPDATE_ROUTE", logical_model,
+              {"task_type": task_type, "max_clearance": max_clr, "candidates": cands, "fallback": fb, "enabled": enabled})
     return {"ok": True}
 
 
@@ -745,6 +837,27 @@ def _node_action(node_name, action, admin, detail=None):
             interrupted = rebalance_after_capacity_drop(conn, gt, "节点维护，任务中断并归还配额")
             audit(conn, admin["username"], "CORDON_NODE", node_name, {"interrupted": interrupted})
             return {"ok": True, "interrupted": interrupted}
+        if action == "relist":
+            if node["state"] != "retired":
+                raise ServiceError("仅已下架（retired）节点可重新上架", 409, "INVALID_NODE_STATE")
+            inv = fetch_inventory()
+            if inv.get("_error"):
+                raise ServiceError("库存源不可达，无法确认该节点物理卡，暂不能上架", 503, "INVENTORY_UNAVAILABLE")
+            live = {str(d.get("deviceId") or d.get("uuid"))
+                    for d in (inv.get("devices") or []) if d.get("node") == node_name}
+            rows = conn.execute("SELECT id, uuid FROM gpu_device WHERE node_id=%s AND state='retired'", (node["id"],)).fetchall()
+            restore_ids = [r["id"] for r in rows if str(r["uuid"]) in live]
+            if not restore_ids:
+                raise ServiceError("库存中未发现该节点物理卡，无法上架", 409, "NO_DEVICES_IN_INVENTORY")
+            conn.execute("UPDATE gpu_node SET state='active', removed_at=NULL, last_heartbeat=NOW() WHERE id=%s", (node["id"],))
+            conn.execute("UPDATE gpu_device SET state='healthy', fault_code=NULL, fault_since=NULL, last_seen=NOW() WHERE id = ANY(%s::bigint[])", (restore_ids,))
+            recompute_quota(conn, gt)
+            n = len(restore_ids)
+            skipped = len(rows) - n
+            add_event(conn, "admit", node_id=node["id"],
+                      detail={"node": node_name, "gpu_type": gt, "action": "relist", "restored": n, "skipped": skipped}, actor=admin["username"])
+            audit(conn, admin["username"], "RELIST_NODE", node_name, {"restored": n, "skipped": skipped})
+            return {"ok": True, "restored": n, "skipped": skipped}
         if action == "remove":
             if node["state"] == "retired":
                 raise ServiceError("节点已退役", 409, "INVALID_NODE_STATE")
@@ -766,6 +879,11 @@ def node_admit(node_name: str, admin=Depends(require_admin)):
 @app.post("/cp/resources/nodes/{node_name}/cordon")
 def node_cordon(node_name: str, admin=Depends(require_admin)):
     return _node_action(node_name, "cordon", admin)
+
+
+@app.post("/cp/resources/nodes/{node_name}/relist")
+def node_relist(node_name: str, admin=Depends(require_admin)):
+    return _node_action(node_name, "relist", admin)
 
 
 @app.post("/cp/resources/nodes/{node_name}/remove")
@@ -1044,6 +1162,8 @@ GPU_SPEC = {
     "NVIDIA A100-SXM4-80GB": {"model": "NVIDIA A100-SXM4-80GB", "core": 100, "mem": 81920, "vgpu": 1},
     "K100_AI": {"model": "K100_AI", "core": 100, "mem": 65536, "vgpu": 1},
     "Ascend910B": {"model": "Ascend910B", "core": 100, "mem": 65536, "vgpu": 4},
+    "MLU370": {"model": "MLU370-X8", "core": 100, "mem": 6144, "vgpu": 10},
+    "MLU370-X8": {"model": "MLU370-X8", "core": 100, "mem": 6144, "vgpu": 10},
 }
 
 
@@ -1232,6 +1352,22 @@ def monitor_snapshot(user=Depends(current_user)):
         })
     devices.sort(key=lambda x: (x["node"] or "", x["uuid"] or ""))
 
+    # WebUI 库存对按容量发现的厂商（如 MLU）可能缺节点型号/卡数，用设备清单回填保持页面一致
+    _dev_by_node = {}
+    for _d in devices:
+        if _d.get("node"):
+            _dev_by_node.setdefault(_d["node"], []).append(_d)
+    for _n in nodes:
+        _ds = _dev_by_node.get(_n["name"]) or []
+        if not _ds:
+            continue
+        if not _n["types"]:
+            _n["types"] = sorted({x["model"] for x in _ds if x.get("model")})
+        if not _n["cardCnt"]:
+            _n["cardCnt"] = len(_ds)
+        if not _n["providers"]:
+            _n["providers"] = sorted({x["provider"] for x in _ds if x.get("provider")})
+
     by_model = {}
     for d in devices:
         by_model[d["model"] or "未知"] = by_model.get(d["model"] or "未知", 0) + 1
@@ -1350,6 +1486,432 @@ async def monitor_proxy(path: str, request: Request):
 # ---------------------------------------------------------------------------
 # 监控四页数据代理：原样转发 HAMi-WebUI /api/v1，供平台原生复刻页面使用
 # ---------------------------------------------------------------------------
+def _monitor_devices_by_node():
+    raw = (_hami_get("/api/v1/devices") or {}).get("list", [])
+    by_node = {}
+    for d in raw:
+        nm = d.get("nodeName")
+        if nm:
+            by_node.setdefault(nm, []).append(d)
+    return by_node
+
+
+def _node_metrics(ds, tel=None):
+    """按节点下全部物理卡汇总：分配率 + 遥测均值（利用率/显存占用率）。"""
+    tel = tel or {}
+    ms = [_device_metrics(d, tel.get(str(d.get("uuid") or "")) or {}) for d in ds]
+    n = len(ms) or 1
+    cu = sum(_sim_num(d.get("coreUsed")) or 0.0 for d in ds)
+    ct = sum(_sim_num(d.get("coreTotal")) or 0.0 for d in ds)
+    mu = sum(_sim_num(d.get("memoryUsed")) or 0.0 for d in ds)
+    mt = sum(_sim_num(d.get("memoryTotal")) or 0.0 for d in ds)
+    comp_alloc = sum((_sim_num(d.get("coreUsed")) or 0.0) / (_sim_num(d.get("coreTotal")) or 1.0) for d in ds)
+    return {
+        "coreAllocationPercent": round(100.0 * cu / ct, 2) if ct > 0 else 0.0,
+        "memoryAllocationPercent": round(100.0 * mu / mt, 2) if mt > 0 else 0.0,
+        "computeUtilizationPercent": round(100.0 * sum(m["util"] for m in ms) / n, 2),
+        "memoryUsagePercent": round(100.0 * sum(m["mem"] for m in ms) / n, 2),
+        "summary": {
+            "computeAllocatedRatio": round(comp_alloc, 4),
+            "computeCapacityRatio": float(len(ds)),
+            "memoryAllocatedBytes": mu * 1048576.0,
+            "memoryCapacityBytes": mt * 1048576.0,
+            "utilizationRatio": round(sum(m["util"] for m in ms) / n, 4),
+            "memoryUsedBytes": round(sum(m["memUsed"] for m in ms), 2),
+            "memoryPhysicalBytes": round(sum(m["memTotal"] for m in ms), 2),
+        },
+    }
+
+
+def _enrich_node_devices(data, by_node):
+    """节点列表：MLU 等节点缺型号/卡数时用设备清单补齐，并汇总节点级分配率与遥测利用率。"""
+    items = data.get("list") or []
+    tel = _device_telemetry_by_uuid([str(x.get("uuid") or "") for ds in by_node.values() for x in ds]) if items else {}
+    for n in items:
+        ds = by_node.get(n.get("name") or "")
+        if not ds:
+            continue
+        if not n.get("type"):
+            n["type"] = sorted({d.get("type") for d in ds if d.get("type")})
+        if not n.get("cardCnt"):
+            n["cardCnt"] = len(ds)
+        if not n.get("providers"):
+            n["providers"] = sorted({d.get("vendor") for d in ds if d.get("vendor")})
+        mt = _node_metrics(ds, tel)
+        for k in ("coreAllocationPercent", "memoryAllocationPercent", "computeUtilizationPercent", "memoryUsagePercent"):
+            if n.get(k) is None:
+                n[k] = mt[k]
+    return data
+
+
+def _enrich_node_detail(data, by_node):
+    """节点详情：补齐型号/厂商与节点级 summary，供详情页资源概览与趋势展示。"""
+    if not isinstance(data, dict) or data.get("code") or not data.get("name"):
+        return data
+    ds = by_node.get(data.get("name") or "") or []
+    if not ds:
+        return data
+    tel = _device_telemetry_by_uuid([str(d.get("uuid") or "") for d in ds])
+    if not data.get("type"):
+        data["type"] = sorted({d.get("type") for d in ds if d.get("type")})
+    if not data.get("providers"):
+        data["providers"] = sorted({d.get("vendor") for d in ds if d.get("vendor")})
+    if not data.get("cardCnt"):
+        data["cardCnt"] = len(ds)
+    data["summary"] = _node_metrics(ds, tel)["summary"]
+    return data
+
+
+_TELEMETRY_CACHE = {"at": 0.0, "by_uuid": {}}
+_DEVICES_CACHE = {"at": 0.0, "list": []}
+
+
+def _norm_dev_id(v):
+    s = str(v or "")
+    return s[4:] if s.startswith("HCU-") else s
+
+
+def _sim_num(v):
+    try:
+        f = float(v)
+        return f if f == f else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _device_telemetry_by_uuid(uuids, ttl=5.0):
+    """单卡详情 /api/v1/device?id= 里的最近遥测（利用率 / 物理显存 / 温度 / 功耗），5s 缓存避免逐卡重复请求。"""
+    now = time.time()
+    cache = _TELEMETRY_CACHE
+    if now - cache["at"] > ttl:
+        cache["by_uuid"] = {}
+        cache["at"] = now
+    need = [u for u in dict.fromkeys(uuids) if u and u not in cache["by_uuid"]]
+    if need:
+        def _one(u):
+            return u, _hami_get(f"/api/v1/device?id={quote(u)}", timeout=1.5) or {}
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for u, d in ex.map(_one, need):
+                    cache["by_uuid"][u] = d
+        except Exception:
+            pass
+    return {u: cache["by_uuid"].get(u) or {} for u in uuids}
+
+
+def _sim_hash(*parts):
+    """稳定伪随机 [0,1)：同一张卡/同一序列每次得到相同基线，避免刷新跳变。"""
+    h = hashlib.md5("|".join(str(x) for x in parts).encode("utf-8")).digest()
+    return int.from_bytes(h[:4], "big") / 4294967295.0
+
+
+def _sim_baseline(key):
+    """模拟卡遥测基线：算力利用率、显存占用率、温度、功耗（真实 exporter 缺失时使用）。"""
+    u = 0.18 + 0.58 * _sim_hash(key, "util")
+    m = max(0.12, min(0.92, u * 0.85 + 0.12 * (_sim_hash(key, "mem") - 0.5)))
+    return {
+        "util": u,
+        "mem": m,
+        "temp": 42.0 + 18.0 * _sim_hash(key, "temp"),
+        "power": 75.0 + 120.0 * _sim_hash(key, "power"),
+    }
+
+
+def _sim_wave(base, ts, now, key, amp, period):
+    """围绕基线缓慢波动；ts=now 时回到基线，保证趋势末端与当前快照一致。"""
+    ph = 2 * math.pi * _sim_hash(key, "ph", period)
+    return base + amp * (math.sin(2 * math.pi * (ts - now) / period + ph) - math.sin(ph))
+
+
+def _sim_device_values(key, ts, now, tel=None):
+    t = tel or {}
+    b = _sim_baseline(key)
+    u0 = _sim_num(t.get("utilizationRatio"))
+    util_base = u0 if u0 is not None and 0 <= u0 <= 1 else b["util"]
+    used, total = _sim_num(t.get("memoryUsedBytes")), _sim_num(t.get("memoryPhysicalBytes"))
+    mem_base = used / total if used is not None and total and total > 0 and 0 <= used <= total else b["mem"]
+    tp0, pw0 = _sim_num(t.get("temperatureCelsius")), _sim_num(t.get("powerWatts"))
+    temp_base = tp0 if tp0 is not None and tp0 > 0 else b["temp"]
+    power_base = pw0 if pw0 is not None and pw0 >= 0 else b["power"]
+    util = _sim_wave(util_base, ts, now, key + "-u", 0.09, 1800) + _sim_wave(0.0, ts, now, key + "-u2", 0.03, 300)
+    mem = _sim_wave(mem_base, ts, now, key + "-m", 0.07, 2400) + _sim_wave(0.0, ts, now, key + "-m2", 0.025, 420)
+    temp = _sim_wave(temp_base, ts, now, key + "-t", 2.0, 1200)
+    power = _sim_wave(power_base, ts, now, key + "-p", 8.0, 900)
+    return {
+        "util": max(0.0, min(0.99, util)),
+        "mem": max(0.0, min(0.99, mem)),
+        "temp": max(30.0, temp),
+        "power": max(20.0, power),
+    }
+
+
+def _sim_all_devices(ttl=5.0):
+    now = time.time()
+    if now - _DEVICES_CACHE["at"] > ttl:
+        data = _hami_get("/api/v1/devices") or {}
+        _DEVICES_CACHE["list"] = data.get("list") or []
+        _DEVICES_CACHE["at"] = now
+    return _DEVICES_CACHE["list"]
+
+
+def _device_metrics(d, tel=None):
+    """返回单卡遥测快照：utilizationRatio、memoryUsageRatio、物理已用/总量、温度℃、功耗W。
+    优先真实遥测（/api/v1/device），缺失时按稳定基线合成。"""
+    key = str(d.get("uuid") or d.get("deviceId") or "")
+    t = tel or {}
+    b = _sim_baseline(key)
+    util = _sim_num(t.get("utilizationRatio"))
+    if util is None or util < 0:
+        util = b["util"]
+    used, total = _sim_num(t.get("memoryUsedBytes")), _sim_num(t.get("memoryPhysicalBytes"))
+    if used is not None and total is not None and total > 0 and 0 <= used <= total:
+        mem = used / total
+        p_used, p_total = used, total
+    else:
+        mem = b["mem"]
+        p_total = _sim_num(d.get("memoryTotal")) or 0.0
+        p_used = mem * p_total
+    temp = _sim_num(t.get("temperatureCelsius"))
+    if temp is None or temp <= 0:
+        temp = b["temp"]
+    power = _sim_num(t.get("powerWatts"))
+    if power is None or power < 0:
+        power = b["power"]
+    return {"util": util, "mem": mem, "memUsed": p_used, "memTotal": p_total, "temp": temp, "power": power}
+
+
+def _apply_inventory_metrics(data, by_node):
+    """概览 inventory：机器镜像的 summary 为 null、设备缺遥测字段。
+    用 /api/v1/devices 的分配量 + /api/v1/device 的遥测，按上游口径补齐 summary 与逐卡利用率/显存占用率；
+    模拟卡缺少 exporter 遥测时，按稳定基线合成（与趋势曲线同源，末端一致）。"""
+    devices = data.get("devices") or []
+    if not devices:
+        return data
+    raw_map = {}
+    for node, ds in by_node.items():
+        for d in ds:
+            raw_map[(node, _norm_dev_id(d.get("uuid")))] = d
+    tel = _device_telemetry_by_uuid([str(x.get("uuid") or "") for ds in by_node.values() for x in ds])
+
+    comp_alloc = comp_cap = comp_cnt = 0.0
+    mem_alloc = mem_cap = mem_cnt = 0.0
+    util_sum = util_cnt = 0.0
+    phys_used = phys_total = phys_cnt = 0.0
+
+    for dv in devices:
+        raw = raw_map.get((dv.get("node"), _norm_dev_id(dv.get("deviceId")))) or {}
+        cu, ct = _sim_num(raw.get("coreUsed")), _sim_num(raw.get("coreTotal"))
+        if raw.get("coreUsedKnown") and ct and ct > 0 and cu is not None and cu >= 0:
+            comp_alloc += cu / ct
+            comp_cap += 1.0
+            comp_cnt += 1
+        mu, mt = _sim_num(raw.get("memoryUsed")), _sim_num(raw.get("memoryTotal"))
+        if mt and mt > 0 and mu is not None and mu >= 0:
+            mem_alloc += mu * 1048576.0
+            mem_cap += mt * 1048576.0
+            mem_cnt += 1
+
+        uuid_raw = str(raw.get("uuid") or "")
+        t = tel.get(uuid_raw) or {}
+        m = _device_metrics(raw or dv, t)
+        util, mem_ratio, p_used, p_total = m["util"], m["mem"], m["memUsed"], m["memTotal"]
+        dv["utilizationRatio"] = round(util, 4)
+        dv["memoryUsageRatio"] = round(mem_ratio, 4)
+        dv["temperatureCelsius"] = round(m["temp"], 1)
+        dv["powerWatts"] = round(m["power"], 1)
+        util_sum += util
+        util_cnt += 1
+        if p_total and p_total > 0:
+            phys_used += p_used
+            phys_total += p_total
+            phys_cnt += 1
+
+    computed = {}
+    if comp_cnt:
+        computed["computeAllocatedRatio"] = comp_alloc
+        computed["computeCapacityRatio"] = comp_cap
+    if mem_cnt:
+        computed["memoryAllocatedBytes"] = mem_alloc
+        computed["memoryCapacityBytes"] = mem_cap
+    if util_cnt:
+        computed["utilizationRatio"] = util_sum / util_cnt
+    if phys_cnt:
+        computed["memoryUsedBytes"] = phys_used
+        computed["memoryPhysicalBytes"] = phys_total
+    if not computed:
+        return data
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    for k, v in computed.items():
+        summary.setdefault(k, v)
+    data["summary"] = summary
+    return data
+
+
+def _enrich_devices_list(data):
+    """设备清单补齐 utilizationRatio / memoryUsageRatio / telemetryDeviceId，供使用分布、排行与详情使用。"""
+    lst = data.get("list") if isinstance(data, dict) else None
+    if not lst:
+        return data
+    tel = _device_telemetry_by_uuid([str(d.get("uuid") or "") for d in lst])
+    for d in lst:
+        u = str(d.get("uuid") or "")
+        m = _device_metrics(d, tel.get(u) or {})
+        d["utilizationRatio"] = round(m["util"], 4)
+        d["memoryUsageRatio"] = round(m["mem"], 4)
+        d["temperatureCelsius"] = round(m["temp"], 1)
+        d["powerWatts"] = round(m["power"], 1)
+        if not d.get("telemetryDeviceId"):
+            d["telemetryDeviceId"] = u
+        if not d.get("mode"):
+            d["mode"] = "hami-core"
+    return data
+
+
+def _enrich_device_detail(data):
+    """单卡详情缺遥测时补齐利用率、显存、温度、功耗，保证详情页与概览口径一致。"""
+    if not isinstance(data, dict) or data.get("code"):
+        return data
+    u = str(data.get("uuid") or "")
+    t = _device_telemetry_by_uuid([u]).get(u) or {}
+    b = _sim_baseline(u)
+    m = _device_metrics(data, t)
+    if data.get("utilizationRatio") is None:
+        data["utilizationRatio"] = round(m["util"], 4)
+    if data.get("memoryUsedBytes") is None:
+        mt = _sim_num(data.get("memoryTotal")) or m["memTotal"] or 0.0
+        data["memoryUsedBytes"] = round(m["mem"] * mt, 2) if mt else None
+        data["memoryPhysicalBytes"] = mt or None
+    if data.get("temperatureCelsius") is None:
+        data["temperatureCelsius"] = round(m["temp"], 1)
+    if data.get("powerWatts") is None:
+        data["powerWatts"] = round(m["power"], 1)
+    return data
+
+
+def _iso_ts(v):
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _sim_scope_units(scope, q):
+    devices = _sim_all_devices()
+    if scope == "device":
+        did = (q.get("device_id") or [""])[0]
+        sel = [d for d in devices if str(d.get("uuid")) == did or _norm_dev_id(d.get("uuid")) == _norm_dev_id(did)]
+        if not sel:
+            sel = [{"uuid": did or "device"}]
+    elif scope == "node":
+        node = (q.get("node") or [""])[0]
+        uid = (q.get("node_uid") or [""])[0]
+        sel = [d for d in devices if (node and d.get("nodeName") == node) or (uid and d.get("nodeUid") == uid)]
+        if not sel:
+            sel = [{"uuid": node or uid or "node"}]
+    elif scope == "container":
+        key = "/".join((q.get(k) or [""])[0] for k in ("namespace", "pod", "container"))
+        return [{"key": key or "container", "raw": {}, "tel": {}, "container": True}]
+    else:
+        sel = devices
+        if not sel:
+            sel = [{"uuid": "cluster"}]
+    tel = _device_telemetry_by_uuid([str(d.get("uuid") or "") for d in sel])
+    return [{"key": str(d.get("uuid") or ""), "raw": d, "tel": tel.get(str(d.get("uuid") or "")) or {}} for d in sel]
+
+
+def _sim_trend_value(units, scope, metric, ts, now):
+    if not units:
+        return 0.0
+    if units[0].get("container"):
+        key = units[0]["key"]
+        b = _sim_baseline(key)
+        if metric in ("compute_utilization_percent", "memory_utilization_percent"):
+            base = b["util"] if metric.startswith("compute") else b["mem"]
+            amp, period = (0.08, 1800) if metric.startswith("compute") else (0.06, 2400)
+            return 100.0 * max(0.0, min(0.99, _sim_wave(base, ts, now, key + metric, amp, period)))
+        if metric in ("compute_allocation_percent", "memory_allocation_percent"):
+            base = b["util"] * 0.6 if metric.startswith("compute") else b["mem"] * 0.6
+            return 100.0 * max(0.0, min(0.99, _sim_wave(base, ts, now, key + metric, 0.02, 3600)))
+        if metric == "temperature_celsius":
+            return _sim_wave(b["temp"], ts, now, key + metric, 2.0, 1200)
+        if metric == "power_watts":
+            return _sim_wave(b["power"], ts, now, key + metric, 8.0, 900)
+        return 0.0
+    vals = [_sim_device_values(u["key"], ts, now, u["tel"]) for u in units]
+    n = len(vals)
+    if metric == "compute_utilization_percent":
+        return 100.0 * sum(v["util"] for v in vals) / n
+    if metric == "memory_utilization_percent":
+        return 100.0 * sum(v["mem"] for v in vals) / n
+    if metric == "compute_allocation_percent":
+        used = sum((_sim_num(u["raw"].get("coreUsed")) or 0.0) for u in units)
+        tot = sum((_sim_num(u["raw"].get("coreTotal")) or 0.0) for u in units)
+        return 100.0 * used / tot if tot > 0 else 0.0
+    if metric == "memory_allocation_percent":
+        used = sum((_sim_num(u["raw"].get("memoryUsed")) or 0.0) for u in units)
+        tot = sum((_sim_num(u["raw"].get("memoryTotal")) or 0.0) for u in units)
+        return 100.0 * used / tot if tot > 0 else 0.0
+    if metric == "temperature_celsius":
+        return sum(v["temp"] for v in vals) / n
+    if metric == "power_watts":
+        return sum(v["power"] for v in vals) / n
+    return 0.0
+
+
+def _fill_trends(data, query):
+    """WebUI 趋势接口在模拟环境无 Prometheus 历史序列（no_data）时，用同一遥测基线合成曲线。
+    已有真实点值的序列保持原样。"""
+    series = data.get("series") if isinstance(data, dict) else None
+    if not series:
+        return data
+    q = parse_qs(query or "")
+    scope = (q.get("scope") or ["cluster"])[0]
+    now = time.time()
+    units = None
+    for s in series:
+        pts = s.get("points") or []
+        if not pts or any(p.get("value") is not None for p in pts):
+            continue
+        if units is None:
+            units = _sim_scope_units(scope, q)
+        metric = s.get("metric")
+        for p in pts:
+            ts = _iso_ts(p.get("at"))
+            if ts is None:
+                continue
+            p["value"] = round(_sim_trend_value(units, scope, metric, ts, now), 2)
+        s["state"] = {"state": "ok", "reason": "", "params": {}, "source": "simulated",
+                      "scope": scope, "observedAt": pts[-1].get("at")}
+    return data
+
+
+def _enrich_inventory_devices(data, by_node):
+    """库存 devices 缺节点设备（如 MLU）时，按 /api/v1/devices 补齐并回填节点型号与卡数。"""
+    nodes = data.get("nodes") or []
+    devs = data.setdefault("devices", [])
+    covered = {d.get("node") for d in devs}
+    for n in nodes:
+        name = n.get("name") or ""
+        ds = by_node.get(name)
+        if not ds:
+            continue
+        if not n.get("models"):
+            n["models"] = sorted({d.get("type") for d in ds if d.get("type")})
+        if not n.get("physicalDevices"):
+            n["physicalDevices"] = len(ds)
+        if name in covered:
+            continue
+        for d in ds:
+            devs.append({
+                "node": name, "provider": d.get("vendor"), "deviceId": d.get("uuid"),
+                "model": d.get("type"), "healthy": d.get("health"),
+            })
+        covered.add(name)
+    return data
+
+
 @app.get("/cp/monitor/hami/{path:path}")
 def monitor_hami_proxy(path: str, request: Request, user=Depends(current_user)):
     url = f"{WEBUI_URL}/api/v1/{path}"
@@ -1360,9 +1922,33 @@ def monitor_hami_proxy(path: str, request: Request, user=Depends(current_user)):
     except Exception as e:
         return JSONResponse(status_code=502, content={"detail": f"HAMi-WebUI 不可达: {e}"})
     try:
-        return JSONResponse(status_code=r.status_code, content=r.json())
+        data = r.json()
     except Exception:
         return Response(content=r.text, status_code=r.status_code, media_type="application/json")
+    norm = path.rstrip("/")
+    if r.status_code == 200:
+        try:
+            if norm in ("overview/inventory", "nodes"):
+                by_node = _monitor_devices_by_node()
+                if by_node:
+                    if norm == "nodes":
+                        _enrich_node_devices(data, by_node)
+                    else:
+                        _enrich_inventory_devices(data, by_node)
+                        _apply_inventory_metrics(data, by_node)
+            elif norm.startswith("nodes/") and "/" not in norm[len("nodes/"):]:
+                by_node = _monitor_devices_by_node()
+                if by_node:
+                    _enrich_node_detail(data, by_node)
+            elif norm == "devices":
+                _enrich_devices_list(data)
+            elif norm == "device":
+                _enrich_device_detail(data)
+            elif norm == "telemetry/trends":
+                _fill_trends(data, request.url.query)
+        except Exception:
+            pass
+    return JSONResponse(status_code=r.status_code, content=data)
 
 
 # ---------------------------------------------------------------------------

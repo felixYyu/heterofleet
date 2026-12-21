@@ -276,6 +276,8 @@
         type: d.model,
         utilizationRatio: d.utilizationRatio,
         memoryUsageRatio: d.memoryUsageRatio,
+        temperatureCelsius: d.temperatureCelsius,
+        powerWatts: d.powerWatts,
         coreUsed: reg ? reg.coreUsed : null,
         coreTotal: reg ? reg.coreTotal : null,
         memoryUsed: reg ? reg.memoryUsed : null,
@@ -402,7 +404,7 @@
     const summary = inv.summary || {};
     const pct = (v) => (typeof v === 'number' && v >= 0 ? v * 100 : null);
     const gauges = [
-      { title: '算力分配率', help: '已分配算力份额 ÷ 可分配算力份额。只统计两项数据都可用的卡。', pct: pct(summary.computeAllocatedRatio && summary.computeCapacityRatio ? summary.computeAllocatedRatio / summary.computeCapacityRatio : null), unit: '%' },
+      { title: '算力分配率', help: '已分配算力份额 ÷ 可分配算力份额。只统计两项数据都可用的卡。', pct: pct(summary.computeAllocatedRatio != null && summary.computeCapacityRatio ? summary.computeAllocatedRatio / summary.computeCapacityRatio : null), unit: '%' },
       { title: '显存分配率', help: '已分配显存 ÷ 可调度显存（含超配容量）。只统计两项数据都可用的卡。', pct: summary.memoryAllocatedBytes != null && summary.memoryCapacityBytes ? (summary.memoryAllocatedBytes / summary.memoryCapacityBytes) * 100 : null, unit: '%' },
       { title: '算力利用率', help: '当前物理卡算力利用率的平均值。只统计有读数的卡。', pct: pct(summary.utilizationRatio), unit: '%' },
       { title: '显存占用率', help: '已用物理显存 ÷ 物理显存总量。只统计两项数据都可用的卡。', pct: summary.memoryUsedBytes != null && summary.memoryPhysicalBytes ? (summary.memoryUsedBytes / summary.memoryPhysicalBytes) * 100 : null, unit: '%' },
@@ -496,7 +498,7 @@
       </div>
       ${timeBar('overview', st)}
       <div class="hu-trend-grid">${computeCard}${memCard}</div>
-      ${card('GPU 使用分布', usageHtml, { help: '横轴表示每张卡最近一次上报的使用率，未部署 exporter 时显示无数据。' })}
+      ${card('GPU 使用分布', usageHtml, { help: '按型号展示物理卡最近一次上报的算力利用率与显存占用率均值；无 exporter 的模拟卡使用基线遥测。' })}
     </div>`;
     bindDonuts();
   }
@@ -702,7 +704,7 @@
       return `<tr>
         ${show('uuid') ? `<td><div class="hu-name-cell">${vendorMark(c.vendor)}<span class="hu-name-text"><span class="hu-name-link" onclick="go('${toDev}')">${esc(c.displayId)}</span><span class="hu-name-sub">${modelWord(c.vendor)} 型号：${esc(c.model || '--')}</span></span></div></td>` : ''}
         ${show('health') ? `<td><span class="hu-status ${healthClass(c.health)}"><span class="ic">${c.health === true ? '✓' : c.health === false ? '!' : '·'}</span>${healthLabel(c.health)}</span>${c.unconfigured ? ' <span class="hu-name-sub">未配置</span>' : ''}</td>` : ''}
-        ${show('temp') ? '<td class="hu-muted">--</td>' : ''}
+        ${show('temp') ? `<td>${typeof c.temperatureCelsius === 'number' && Number.isFinite(c.temperatureCelsius) ? trim2(c.temperatureCelsius) + ' ℃' : '<span class="hu-muted">--</span>'}</td>` : ''}
         ${show('mode') ? `<td>${modeText ? `<span class="hu-mode-cell">${modeText === 'HAMi-core 模式' ? '<span style="color:#0052d9">◫</span>' : ''}${esc(modeText)}</span>` : '<span class="hu-muted">--</span>'}</td>` : ''}
         ${show('node') ? `<td>${c.nodeName ? `<span class="hu-name-link" onclick="go('${toNode}')">${esc(c.nodeName)}</span>` : '--'}</td>` : ''}
         ${show('coreRem') ? `<td>${coreRem}</td>` : ''}
@@ -991,7 +993,7 @@
     const ok = !!(node.isReady && node.isSchedulable);
     const vendor = (node.providers || [])[0] || (node.type && node.type[0] || '').startsWith('Ascend') ? 'Ascend' : ((node.providers || [])[0] || '');
     const vendorRaw = (node.providers || [])[0] || '';
-    const summary = (d.inv && d.inv.summary) || {};
+    const summary = node.summary || (d.inv && d.inv.summary) || {};
     const computeAlloc = summary.computeAllocatedRatio != null && summary.computeCapacityRatio ? (summary.computeAllocatedRatio / summary.computeCapacityRatio) * 100 : null;
     const computeUse = summary.utilizationRatio != null ? summary.utilizationRatio * 100 : null;
     const memAlloc = summary.memoryAllocatedBytes != null && summary.memoryCapacityBytes ? (summary.memoryAllocatedBytes / summary.memoryCapacityBytes) * 100 : null;
@@ -1047,7 +1049,7 @@
             { label: '分配率', value: circlePct(computeAlloc), help: '已分配算力份额 ÷ 可分配算力份额。' },
             { label: '利用率', value: circlePct(computeUse), help: '当前物理卡算力利用率的平均值。' },
           ])}
-          ${resCardMini(ICON.mem, summary.memoryCapacityBytes ? gib(summary.memoryCapacityBytes / 1024) : '--', `可调度 ${word} 显存`, [
+          ${resCardMini(ICON.mem, summary.memoryCapacityBytes ? gib(summary.memoryCapacityBytes / 1048576) : '--', `可调度 ${word} 显存`, [
             { label: '分配率', value: circlePct(memAlloc), help: '已分配显存 ÷ 可调度显存。' },
             { label: '占用率', value: circlePct(memUse), help: '已用物理显存 ÷ 物理显存总量。' },
           ])}
@@ -1085,10 +1087,18 @@
     }
     const d = st.datas[key];
     const c = d.card;
+    const dev = d.device || {};
     const containers = (d.containers && d.containers.items) || [];
     const ok = c.health === true;
     const word = vendorWord(c.vendor);
     const cp = corePct(c), mp = memPct(c);
+    const cardUtil = typeof dev.utilizationRatio === 'number' ? dev.utilizationRatio : c.utilizationRatio;
+    const cardMemUse = typeof dev.memoryUsageRatio === 'number' ? dev.memoryUsageRatio
+      : (dev.memoryUsedBytes != null && dev.memoryPhysicalBytes ? Number(dev.memoryUsedBytes) / Number(dev.memoryPhysicalBytes) : c.memoryUsageRatio);
+    const utilPct = typeof cardUtil === 'number' && Number.isFinite(cardUtil) ? cardUtil * 100 : null;
+    const memUsePct = typeof cardMemUse === 'number' && Number.isFinite(cardMemUse) ? cardMemUse * 100 : null;
+    const tempVal = typeof dev.temperatureCelsius === 'number' ? dev.temperatureCelsius : c.temperatureCelsius;
+    const powerVal = typeof dev.powerWatts === 'number' ? dev.powerWatts : c.powerWatts;
     const coreTotalTxt = c.coreTotal != null ? trim2(c.coreTotal / 100) : '--';
     const memTotalTxt = c.memoryTotal != null ? gib(c.memoryTotal) : '--';
     const coreUsedTxt = c.coreUsed != null && c.coreTotal ? `${trim2(c.coreUsed / 100)} (${cp != null ? trim2(cp) + '%' : '0%'})` : '--';
@@ -1120,16 +1130,16 @@
         <div style="display:flex;align-items:center;gap:10px">${vendorMark(c.vendor)}<div><div style="font-size:14px;font-weight:500">${esc(c.model || '--')}</div><div class="hu-name-sub">${modelWord(c.vendor)} 型号</div></div></div>
         <div><div class="k" style="font-size:12px;color:#8a97a5">所属节点</div><div class="v" style="margin-top:4px">${c.nodeName ? `<span class="hu-name-link" onclick="go('${toNode}')">${esc(c.nodeName)}</span>` : '--'}</div></div>
         <div><div class="k" style="font-size:12px;color:#8a97a5">切分方式</div><div class="v" style="margin-top:4px">${modeText || '--'}</div></div>
-        <div style="display:flex;gap:26px"><div><div class="k" style="font-size:12px;color:#8a97a5">温度</div><div class="v" style="margin-top:4px">--</div></div><div><div class="k" style="font-size:12px;color:#8a97a5">功率</div><div class="v" style="margin-top:4px">--</div></div></div>
+        <div style="display:flex;gap:26px"><div><div class="k" style="font-size:12px;color:#8a97a5">温度</div><div class="v" style="margin-top:4px">${typeof tempVal === 'number' && Number.isFinite(tempVal) ? trim2(tempVal) + ' ℃' : '--'}</div></div><div><div class="k" style="font-size:12px;color:#8a97a5">功率</div><div class="v" style="margin-top:4px">${typeof powerVal === 'number' && Number.isFinite(powerVal) ? trim2(powerVal) + ' W' : '--'}</div></div></div>
       </div>`)}
       ${card('资源概览', `<div class="hu-res-cards">
         ${resCardMini(ICON.core, coreTotalTxt, '算力总量', [
           { label: '已分配', value: `${coreUsedTxt} ${circlePct(cp)}`, help: '已分配给工作负载的算力份额 ÷ 可分配算力份额。' },
-          { label: '已用', value: '--', help: '物理卡最近一次上报的算力利用率。' },
+          { label: '已用', value: circlePct(utilPct), help: '物理卡最近一次上报的算力利用率。' },
         ])}
         ${resCardMini(ICON.mem, memTotalTxt, `可调度 ${word} 显存`, [
           { label: '已分配', value: `${memUsedTxt} ${circlePct(mp)}`, help: '已分配给工作负载的显存 ÷ 可调度显存。' },
-          { label: '已用', value: '--', help: '物理显存占用率。' },
+          { label: '已用', value: circlePct(memUsePct), help: '物理显存占用率。' },
         ])}
       </div>`)}
       ${card('切分与占用', `<div class="hu-dev-alloc">
